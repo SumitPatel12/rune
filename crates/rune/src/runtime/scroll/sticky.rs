@@ -546,7 +546,7 @@ impl<S: 'static> Runtime<S> {
                     continue;
                 } else if let Some((v_path, row_key, in_row)) = &k.virtual_row
                     && let Some(v) = self.virtuals.get(v_path)
-                    && let Some(idx) = v.index_of(row_key)
+                    && let Some(idx) = v.find(crate::runtime::playground_host::handler_states_ref(&self.state, self.playground.as_deref()), row_key)
                 {
                     f64::from(v.top + v.pad_top + v.prefix(idx) + *in_row)
                 } else {

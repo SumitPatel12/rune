@@ -113,19 +113,19 @@ impl<S: 'static> Runtime<S> {
         }).or_else(|| {
             self.nodes.iter().filter(|n| in_scope(&n.path, scope)).filter_map(|n| {
                 let v = self.virtuals.get(&n.path)?;
-                let index = v.index_of(key).or_else(|| {
+                let state = crate::runtime::playground_host::handler_states_ref(&self.state, self.playground.as_deref());
+                let index = v.find(state, key).or_else(|| {
                     key.rmatch_indices('/').find_map(|(at, _)| {
                         let (scope, row_key) = (&key[..at], &key[at + 1..]);
                         let mut keyed = n.path.rsplit('/').filter(|seg| !seg.starts_with('#'));
-                        scope.rsplit('/').all(|seg| keyed.next() == Some(seg)).then(|| v.index_of(row_key))?
+                        scope.rsplit('/').all(|seg| keyed.next() == Some(seg)).then(|| v.find(state, row_key))?
                     })
                 }).or_else(|| {
                     // `"row/mark"` names an element or highlight inside unmounted row `row`.
-                    key.match_indices('/').find_map(|(at, _)| v.index_of(&key[..at]))
+                    key.match_indices('/').find_map(|(at, _)| v.find(state, &key[..at]))
                 })?;
-                let row_key = &v.keys[index];
                 let top = f64::from(v.top + v.pad_top + v.prefix(index));
-                let height = f64::from(v.height(row_key));
+                let height = f64::from(v.height_at(index));
                 let end = f64::from(v.top + v.pad_top + v.prefix(v.keys.len()) + v.pad_bottom);
                 Some((v.scroll_path.clone(), top, height, f64::from(v.viewport), top, height, end))
             }).next()

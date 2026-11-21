@@ -24,6 +24,25 @@ pub(super) fn collect_virtual_inputs(el: &El, parent: &str, index: usize, inert:
     }
 }
 
+/// Has a list keyed on demand meet the keys of `range`, reporting the ones it renamed.
+pub(super) fn meet_rows(
+    v: &mut crate::el::virtual_list::VirtualList,
+    rows: &crate::el::virtual_rows::RowSource,
+    state: crate::states::StatesRef<'_>,
+    range: std::ops::Range<usize>,
+    path: &str,
+    key_warnings: &mut Option<Vec<String>>,
+) {
+    let duplicates: Vec<_> = v.meet(range, |i| (rows.key)(state, i)).into_iter().map(|key| {
+        let message = format!("duplicate virtual row key {key:?} under {path:?}; give rows unique keys");
+        crate::input::key_diagnostics::Duplicate { key, message }
+    }).collect();
+    match key_warnings.as_mut() {
+        Some(out) => out.extend(duplicates.into_iter().map(|d| d.message)),
+        None => crate::input::key_diagnostics::warn_once(&duplicates),
+    }
+}
+
 impl<S: 'static> Runtime<S> {
     pub(super) fn measure(&mut self, tx: &Tx) -> Measured {
         self.measure_pass(tx, true)
@@ -258,16 +277,27 @@ impl<S: 'static> Measurement<'_, S> {
             }
             v.indexed = source.is_some();
             let version = el.virtual_rows_version.filter(|_| source.is_some());
+            // Keyed on demand, a list is told of a change by its version alone.
+            let lazy = source.as_deref().filter(|rows| rows.index.is_some() && version.is_some());
             let same = match &source {
-                Some(rows) => rows.count == v.keys.len()
-                    && (self.state_unchanged || (version.is_some() && version == v.keys_version) || (0..rows.count).all(|i| (rows.key)(state, i) == v.keys[i])),
+                Some(rows) => rows.count == v.keys.len() && v.lazy == lazy.is_some()
+                    && (self.state_unchanged || (version.is_some() && version == v.keys_version)
+                        || (lazy.is_none() && (0..rows.count).all(|i| (rows.key)(state, i) == v.keys[i]))),
                 None => v.same_keys(el.children.iter().map(|c| c.key.as_deref())),
             };
             v.keys_version = version;
+            if let Some(rows) = lazy.filter(|_| same) {
+                let range = v.near(offset, pinned);
+                meet_rows(v, rows, state, range, &path, self.key_warnings);
+            }
             // Most commits keep the same rows; only a change pays for sets of every key.
             let anchor = if same {
                 if pinned { None } else { v.first_visible(offset, |_| true) }
+            } else if let Some(rows) = lazy {
+                v.lazy = true;
+                v.set_lazy_keys(rows.count, (!pinned).then_some(offset), |key| rows.index_of(state, key))
             } else {
+                v.lazy = false;
                 let mut keys: Vec<_> = match &source {
                     Some(rows) => (0..rows.count).map(|i| (rows.key)(state, i).into_owned()).collect(),
                     None => el.children.iter().map(|c| c.key.clone().expect("virtual rows require stable keys")).collect(),
@@ -308,6 +338,10 @@ impl<S: 'static> Measurement<'_, S> {
             // fill the viewport or a settle. A list's first showing is all new rows: it mounts
             // its viewport and a budget of overscan, and the rest fills over the next frames.
             let budget = v.indexed && !self.retry && !tx.settle;
+            if let Some(rows) = lazy {
+                let range = v.near(offset, pinned);
+                meet_rows(v, rows, state, range, &path, self.key_warnings);
+            }
             let shown = std::mem::take(&mut v.shown);
             // A live-only check's commit keeps the rows mounted now while they still cover the
             // viewport, as skipping the commit would: re-picking the overscan for a viewport that
@@ -318,6 +352,10 @@ impl<S: 'static> Measurement<'_, S> {
                 v.select(offset, pinned, budget.then_some(&shown));
             }
             if force_all { v.range = 0..v.keys.len(); v.before = 0.0; v.after = 0.0; }
+            if let Some(rows) = lazy {
+                let range = v.range.clone();
+                meet_rows(v, rows, state, range, &path, self.key_warnings);
+            }
             // Keys are unique, so a key is mounted when its row's index is in the range.
             for key in shown.iter().filter(|k| v.index_of(k).is_some_and(|i| !v.range.contains(&i))) {
                 self.virtual_culled.insert(format!("{path}/{key}"));
@@ -557,7 +595,7 @@ impl<S: 'static> Runtime<S> {
             } else {
                 let matches = |k: &str| rest == k || rest.strip_prefix(k).is_some_and(|t| t.starts_with('/'));
                 if !v.focused_row.as_deref().is_some_and(matches) {
-                    v.focused_row = v.keys.iter().find(|k| matches(k)).cloned();
+                    v.focused_row = v.keys.iter().find(|k| !k.is_empty() && matches(k)).cloned();
                 }
             }
         }

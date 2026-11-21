@@ -1,5 +1,6 @@
 //! Virtual row bookkeeping. Only geometry outside the mounted window is estimated.
 
+use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
 use std::ops::Range;
 
@@ -22,6 +23,9 @@ pub(crate) struct VirtualList {
     /// Row keys in order; replace them with [`VirtualList::set_keys`].
     pub keys: Vec<String>,
     rows: HashMap<String, Row>,
+    /// Keys come as they are needed (`El::virtual_row_index`): `keys` holds `""` for a row not
+    /// met yet and `rows` only the rows met. [`VirtualList::meet`] fills them in.
+    pub lazy: bool,
     /// The commit each row in `keys` first appeared in.
     born: Vec<u64>,
     /// `keys` changed since the frame began ([`VirtualList::frame_begins`]).
@@ -186,7 +190,7 @@ impl VirtualList {
     /// replaces leave with their exits. Rows mounting with their transition are noted in
     /// `entering`, and the runtime lands the ones that drew out of view, so only what shows fades.
     pub fn mounts_quietly(&mut self, i: usize, commit: u64) -> bool {
-        let quiet = self.born[i] < commit && !(self.keys_fresh && !self.shown.contains(&self.keys[i]));
+        let quiet = self.born.get(i).is_none_or(|&born| born < commit) && !(self.keys_fresh && !self.shown.contains(&self.keys[i]));
         if !quiet { self.entering.insert(self.keys[i].clone()); }
         quiet
     }
@@ -219,7 +223,7 @@ impl VirtualList {
         for (index, key) in keys.iter().enumerate() {
             let old = self.rows.get(key);
             let height = old.and_then(|r| r.height);
-            born.push(old.map_or(commit, |r| self.born[r.index]));
+            born.push(old.map_or(commit, |r| self.born.get(r.index).copied().unwrap_or(0)));
             heights.push(height.unwrap_or(self.estimate));
             assert!(rows.insert(key.clone(), Row { index, height }).is_none(), "virtual row keys must be unique");
         }
@@ -239,10 +243,104 @@ impl VirtualList {
         anchor
     }
 
+    /// Replaces the rows of a list keyed on demand with `count` rows, none of them met. Of the
+    /// rows met before, those mounted, drawn or pinned and those measured off the estimate keep
+    /// their key and height at the index `stays` finds them at now. Returns what
+    /// [`VirtualList::set_keys`] does, looking only at the rows in view.
+    pub fn set_lazy_keys(&mut self, count: usize, offset: Option<f32>, stays: impl Fn(&str) -> Option<usize>) -> Option<(String, f32)> {
+        let stays = |key: &str| stays(key).filter(|&i| i < count);
+        let anchor = offset.and_then(|offset| {
+            let sums = self.sums();
+            let first = sums[1..].partition_point(|&s| self.pad_top + s - self.gap <= offset);
+            (first..self.keys.len())
+                .take_while(|&i| self.pad_top + sums[i] < offset + self.viewport)
+                .find(|&i| !self.keys[i].is_empty() && stays(&self.keys[i]).is_some())
+                .map(|i| (self.keys[i].clone(), self.pad_top + sums[i]))
+        });
+        let mut keys = vec![String::new(); count];
+        let mut heights = vec![self.estimate; count];
+        let mut rows = HashMap::default();
+        for (key, row) in std::mem::take(&mut self.rows) {
+            let kept = row.height.is_some_and(|h| h != self.estimate)
+                || self.shown.contains(&key)
+                || self.drawn.contains(&key)
+                || self.pinned_rows.contains(&key)
+                || self.focused_row.as_ref() == Some(&key)
+                || anchor.as_ref().is_some_and(|(k, _)| *k == key);
+            let Some(index) = Some(&key).filter(|_| kept).and_then(|key| stays(key)) else { continue };
+            if !keys[index].is_empty() { continue; }
+            heights[index] = row.height.unwrap_or(self.estimate);
+            keys[index].clone_from(&key);
+            rows.insert(key, Row { index, height: row.height });
+        }
+        self.keys_fresh = true;
+        self.held = if offset.is_some() { anchor.is_some() } else { !rows.is_empty() };
+        self.rows = rows;
+        self.born.clear();
+        self.keys = keys;
+        self.row_heights = heights;
+        self.sums_stale.set(true);
+        self.reported_visible = None;
+        anchor
+    }
+
+    /// Has a list keyed on demand meet the rows of `range` it hasn't: `key(i)` is row `i`'s key.
+    /// Returns the keys another row met already had, which it renamed as duplicate siblings are.
+    pub fn meet<'a>(&mut self, range: Range<usize>, key: impl Fn(usize) -> Cow<'a, str>) -> Vec<String> {
+        let mut renamed = Vec::new();
+        if !self.lazy { return renamed; }
+        for index in range.start..range.end.min(self.keys.len()) {
+            if !self.keys[index].is_empty() { continue; }
+            let mut k = key(index).into_owned();
+            if self.rows.contains_key(&k) {
+                let name = (1..).map(|n| format!("{k}#dup{n}")).find(|name| !self.rows.contains_key(name)).unwrap();
+                renamed.push(std::mem::replace(&mut k, name));
+            }
+            self.rows.insert(k.clone(), Row { index, height: None });
+            self.keys[index] = k;
+        }
+        renamed
+    }
+
+    /// The rows whose keys [`VirtualList::select`] and the anchor read at `offset`.
+    pub fn near(&self, offset: f32, pinned: bool) -> Range<usize> {
+        if self.keys.is_empty() { return 0..0; }
+        let offset = if pinned { self.max_offset() } else { offset.min(self.max_offset()) };
+        let (start, end) = self.overscan(offset);
+        start..end
+    }
+
+    /// A row's index by key. A list keyed on demand asks its rows about a key it hasn't met.
+    pub fn find(&self, state: crate::states::StatesRef<'_>, key: &str) -> Option<usize> {
+        self.index_of(key).or_else(|| {
+            let rows = self.selection.source.as_ref().filter(|_| self.lazy)?;
+            rows.index_of(state, key).filter(|&i| i < self.keys.len())
+        })
+    }
+
+    /// Row `i`'s key, asked of the rows when a list keyed on demand hasn't met it.
+    pub fn key_at<'a>(&'a self, state: crate::states::StatesRef<'a>, i: usize) -> Cow<'a, str> {
+        match &self.selection.source {
+            Some(rows) if self.lazy && self.keys[i].is_empty() => (rows.key)(state, i),
+            _ => Cow::Borrowed(&self.keys[i]),
+        }
+    }
+
+    /// Row `i`'s height, measured or estimated.
+    pub fn height_at(&self, i: usize) -> f32 {
+        self.row_heights[i]
+    }
+
     pub fn set_estimate(&mut self, estimate: f32) {
         if estimate != self.estimate {
             self.estimate = estimate;
-            self.row_heights = self.keys.iter().map(|k| self.height(k)).collect();
+            self.row_heights = if self.lazy {
+                let mut heights = vec![estimate; self.keys.len()];
+                for row in self.rows.values() { heights[row.index] = row.height.unwrap_or(estimate); }
+                heights
+            } else {
+                self.keys.iter().map(|k| self.height(k)).collect()
+            };
             self.sums_stale.set(true);
         }
     }
@@ -388,7 +486,7 @@ impl VirtualList {
     fn anchor_at(&self, offset: f32) -> Option<(String, f32)> {
         let range = self.visible_range(offset, false);
         let sums = self.sums();
-        range.into_iter().find(|&i| self.rows[&self.keys[i]].height.is_some())
+        range.into_iter().find(|&i| self.rows.get(&self.keys[i]).is_some_and(|r| r.height.is_some()))
             .map(|i| (self.keys[i].clone(), self.pad_top + sums[i]))
             .or_else(|| self.first_visible(offset, |_| true))
     }

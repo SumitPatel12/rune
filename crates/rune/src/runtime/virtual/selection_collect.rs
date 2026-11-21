@@ -41,10 +41,10 @@ impl<S: 'static> Runtime<S> {
         texts: &mut Vec<OffscreenText>,
         providers: &mut Vec<(String, SelectionCopy)>,
     ) {
-        let Some(v) = self.virtuals.get(list_path) else { return };
-        let Some(key) = v.keys.get(r) else { return };
+        let Some(v) = self.virtuals.get(list_path).filter(|v| r < v.keys.len()) else { return };
+        let state = playground_host::handler_states_ref(&self.state, self.playground.as_deref());
+        let key = &v.key_at(state, r).into_owned();
         if let Some(rows) = &v.selection.source {
-            let state = playground_host::handler_states_ref(&self.state, self.playground.as_deref());
             let mut row = (rows.build)(state, r).key(key.clone());
             if !crate::input::key_diagnostics::clean(&row) {
                 let _ = crate::input::key_diagnostics::repair_at(&mut row, &format!("{list_path}/{key}"));
@@ -66,9 +66,13 @@ impl<S: 'static> Runtime<S> {
     /// Pins row `r` of `list_path` in `v.pinned_rows` and ensures its offscreen texts are built in
     /// `v.selection.texts`.
     pub(crate) fn pin_offscreen_row(&mut self, list_path: &str, r: usize) {
-        let Some(v) = self.virtuals.get(list_path) else { return };
+        let state = playground_host::handler_states_ref(&self.state, self.playground.as_deref());
+        let Some(v) = self.virtuals.get_mut(list_path) else { return };
         if v.range.contains(&r) || r >= v.keys.len() {
             return;
+        }
+        if let Some(rows) = v.selection.source.clone() {
+            v.meet(r..r + 1, |i| (rows.key)(state, i));
         }
         let row_key = v.keys[r].clone();
         let already = v.selection.texts.iter().any(|t| t.row_key == row_key);
@@ -246,7 +250,8 @@ impl<S: 'static> Runtime<S> {
                     if hit_cap { break; }
                 } else {
                     prev_mounted = None;
-                    let row_key = &v.keys[r];
+                    let state = playground_host::handler_states_ref(&self.state, self.playground.as_deref());
+                    let row_key = &v.key_at(state, r).into_owned();
                     let mut built_texts = Vec::new();
                     let row_texts: Vec<&OffscreenText> = if v.selection.texts.iter().any(|t| &t.row_key == row_key) {
                         v.selection.texts.iter().filter(|t| &t.row_key == row_key).collect()
@@ -510,15 +515,29 @@ impl<S: 'static> Runtime<S> {
             let Some(v) = self.virtuals.get(&list_path) else { continue };
             let count = v.keys.len();
             let range = v.range.clone();
-            let mut candidate_rows: Vec<usize> = (0..count)
-                .filter(|r| !range.contains(r))
-                .filter(|&r| {
-                    let rk = &v.keys[r];
-                    selector == rk
-                        || selector.strip_prefix(rk.as_str()).is_some_and(|s| s.starts_with('/'))
-                        || selector.rsplit('/').any(|seg| seg == rk)
-                })
-                .collect();
+            let mut candidate_rows: Vec<usize> = if v.lazy {
+                // Keyed on demand, the list is asked for the rows the selector can name.
+                let state = playground_host::handler_states_ref(&self.state, self.playground.as_deref());
+                let mut rows: Vec<usize> = std::iter::once(selector)
+                    .chain(selector.match_indices('/').map(|(at, _)| &selector[..at]))
+                    .chain(selector.rsplit('/'))
+                    .filter_map(|key| v.find(state, key))
+                    .filter(|r| !range.contains(r))
+                    .collect();
+                rows.sort_unstable();
+                rows.dedup();
+                rows
+            } else {
+                (0..count)
+                    .filter(|r| !range.contains(r))
+                    .filter(|&r| {
+                        let rk = &v.keys[r];
+                        selector == rk
+                            || selector.strip_prefix(rk.as_str()).is_some_and(|s| s.starts_with('/'))
+                            || selector.rsplit('/').any(|seg| seg == rk)
+                    })
+                    .collect()
+            };
             if candidate_rows.is_empty() {
                 candidate_rows.extend((0..count).filter(|r| !range.contains(r)).take(MAX_VIRTUAL_COPY_ROWS));
             }
@@ -548,8 +567,9 @@ impl<S: 'static> Runtime<S> {
                         }
                     }
                     SelectRequest::All(_) => {
-                        let row_path = format!("{list_path}/{}", self.virtuals[&list_path].keys[r]);
-                        let row_key = &self.virtuals[&list_path].keys[r];
+                        let state = playground_host::handler_states_ref(&self.state, self.playground.as_deref());
+                        let row_key = &self.virtuals[&list_path].key_at(state, r).into_owned();
+                        let row_path = format!("{list_path}/{row_key}");
                         let row_matches = row_path == selector || crate::flight::selects(selector, &row_path, Some(row_key));
                         let matching: Vec<&OffscreenText> = if row_matches {
                             texts.iter().collect()

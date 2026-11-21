@@ -163,6 +163,7 @@ impl<S: 'static> Measurement<'_, S> {
         self.virtual_inputs.clear();
 
         let mut plans = Vec::with_capacity(self.virtuals.len());
+        let state = playground_host::handler_states_ref(self.state, self.playground);
         for (path, v) in self.virtuals.iter_mut() {
             let list_id = self.path_ids[path];
             let old_list_idx = self.node_index[&list_id];
@@ -197,14 +198,21 @@ impl<S: 'static> Measurement<'_, S> {
             let mut offset = old_scroll.map_or(0.0, |s| s.offset as f32);
             v.viewport = self.nodes[scroll_idx].local.h;
             offset = (offset - v.top).max(0.0);
+            let rows = v.selection.source.as_ref().unwrap().clone();
+            let range = v.near(offset, pinned);
+            measure::meet_rows(v, &rows, state, range, path, self.key_warnings);
             v.anchor = if pinned { None } else { v.first_visible(offset, |_| true) };
             let delta = v.anchor_delta();
             offset = (offset + delta).max(0.0);
+            let range = v.near(offset, pinned);
+            measure::meet_rows(v, &rows, state, range, path, self.key_warnings);
             if let Some(st) = self.scrolls.get_mut(&scroll_id) && !pinned {
                 st.offset = (st.offset + f64::from(delta)).max(0.0);
             }
             let shown = std::mem::take(&mut v.shown);
             v.select(offset, pinned, Some(&shown));
+            let range = v.range.clone();
+            measure::meet_rows(v, &rows, state, range, path, self.key_warnings);
             for key in shown.iter().filter(|k| v.index_of(k).is_some_and(|i| !v.range.contains(&i))) {
                 self.virtual_culled.insert(format!("{path}/{key}"));
             }
@@ -215,7 +223,6 @@ impl<S: 'static> Measurement<'_, S> {
             v.selection.texts.clear();
             v.selection.copy_providers.clear();
             v.selection.unmounted.clear();
-            let rows = v.selection.source.as_ref().unwrap().clone();
 
             let under = |f: &str| f.strip_prefix(path.as_str()).is_some_and(|rest| rest.starts_with('/'));
             let focused = v
@@ -272,7 +279,6 @@ impl<S: 'static> Measurement<'_, S> {
             self.layout_seen.clone(),
         );
         let view_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::View);
-        let state = playground_host::handler_states_ref(self.state, self.playground);
         let mut nested_virtual = false;
         for plan in &mut plans {
             let v = self.virtuals.get_mut(&plan.path).unwrap();

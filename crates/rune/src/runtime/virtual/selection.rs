@@ -477,7 +477,8 @@ impl<S: 'static> Runtime<S> {
                 }
             }
             if let Some(v) = self.virtuals.get(&list_path) && r1 < v.keys.len() {
-                v.keys[r0..=r1].hash(&mut hasher);
+                // Keyed on demand, the rows between are met as they scroll by: only their number is known.
+                if v.lazy { (r1 - r0).hash(&mut hasher) } else { v.keys[r0..=r1].hash(&mut hasher) }
             }
             return hasher.finish();
         }
