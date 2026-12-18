@@ -137,13 +137,15 @@ fn motion_details_use_presented_parents_and_preserve_secure_redaction() {
     for (i, m) in motion.iter().enumerate() {
         let node = rt.motion_element_info(m).unwrap();
         assert_eq!(node.parent, nodes[i].parent);
+        assert_eq!(node.secure, nodes[i].secure);
+        assert_eq!(node.secure, m.is(crate::MotionElement::SECURE));
         assert_eq!(node.parent, rt.element_info(m.id).unwrap().parent);
         assert!(node.parent.is_none_or(|p| p < i));
         assert_eq!(node.rect, m.rect);
         assert_eq!(node.visible, m.visible);
         if node.key.as_deref() == Some("child") {
             found = true;
-            assert!(m.is(crate::MotionElement::SECURE));
+            assert!(node.secure);
             assert_eq!(m.text_hash, 0);
             assert!(node.text.is_none() && node.label.is_none() && node.help.is_none());
             assert!(node.accessible_name.is_none() && node.description.is_none());
@@ -152,6 +154,9 @@ fn motion_details_use_presented_parents_and_preserve_secure_redaction() {
         }
     }
     assert!(found);
+    assert!(info(&nodes, "private").secure);
+    assert!(!nodes[0].secure);
+    assert!(!ElementInfo::stub("example").secure);
 }
 
 #[test]

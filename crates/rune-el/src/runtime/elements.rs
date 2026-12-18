@@ -29,6 +29,9 @@ pub struct ElementInfo {
     pub focused: bool,
     pub focus_visible: bool,
     pub inert: bool,
+    /// Sensitive element or descendant of one. Text and labels are redacted,
+    /// but internal selectors remain available. Omit those from exported reports.
+    pub secure: bool,
     /// Whether this element or an ancestor is disabled ([`El::disabled`](crate::El::disabled) or
     /// [`El::aria_disabled`](crate::El::aria_disabled)).
     pub disabled: bool,

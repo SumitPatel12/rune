@@ -13,6 +13,7 @@ impl Default for ElementInfo {
             focused: false,
             focus_visible: false,
             inert: false,
+            secure: false,
             disabled: false,
             exiting: false,
             flying: false,
