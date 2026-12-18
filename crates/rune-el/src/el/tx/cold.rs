@@ -106,6 +106,17 @@ macro_rules! tx_cold_fields {
         }
 
         impl $name {
+            /// Folding into an empty transaction can keep the incoming allocation.
+            /// Ordinary requests are already in their final slots. Handler-local
+            /// values must still be dropped and the custom fold must still run.
+            #[doc(hidden)] pub fn prepare_first_merge(&mut self) {
+                $( self.$local = Default::default(); )*
+                let one = TxColdCustom {
+                    $( $custom: std::mem::take(&mut self.$custom), )*
+                };
+                self.merge_custom(one);
+            }
+
             /// Folds a later handler's requests into this one's, as `merge` folds a whole `Tx`:
             /// lists keep their order, flags add up, and the later handler's single requests win.
             /// A `local` field belongs to the handler that set it and isn't folded.

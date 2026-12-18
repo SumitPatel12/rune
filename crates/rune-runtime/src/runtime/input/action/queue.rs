@@ -725,8 +725,13 @@ impl IntoIterator for ActionQueue {
 }
 
 #[doc(hidden)] pub fn merge(tx: &mut Tx, one: Tx) {
-    if let Some(one) = one.cold {
-        tx.cold_mut().merge(*one);
+    if let Some(mut incoming) = one.cold {
+        if let Some(pending) = tx.cold.as_mut() {
+            pending.merge(*incoming);
+        } else {
+            incoming.prepare_first_merge();
+            tx.cold = Some(incoming);
+        }
     }
     tx.wakes.extend(one.wakes);
     tx.request_poll |= one.request_poll;

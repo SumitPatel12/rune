@@ -249,3 +249,45 @@ fn touch_handle_ops_box_merge_in_order_and_drain() {
     assert!(base.take_cold(|cold| &mut cold.touch_handle_ops).is_empty());
     assert!(!base.frame_work());
 }
+
+#[test]
+fn first_cold_request_reuses_its_box_and_folds_like_a_default_transaction() {
+    let mut incoming = Tx::default();
+    incoming.select_all_text("row");
+    let cold = incoming.cold_mut();
+    // Cover every fold category and both local and custom fields.
+    cold.scroll_stops.push("a".into());
+    cold.urgent_frame = true;
+    cold.srgb_blend = Some(false);
+    cold.title = Some("first".into());
+    cold.live_growth = vec![("stack".into(), false), ("stack".into(), true)];
+    cold.select_from_change = true;
+    cold.link_rect = Some([1.0; 4]);
+    cold.retained_only = true;
+    cold.copy_writes = 2;
+    let address = std::ptr::from_ref(&*cold);
+    let mut expected = TxCold::default();
+    expected.merge(cold.clone());
+
+    let mut pending = Tx::default();
+    crate::runtime::input::action::merge(&mut pending, incoming);
+    let first = pending.cold().unwrap();
+    assert_eq!(std::ptr::from_ref(first), address);
+    assert_eq!(format!("{first:?}"), format!("{expected:?}"));
+    assert_eq!(first.live_growth, [("stack".to_owned(), true)]);
+    assert!(first.select_from_change);
+    assert_eq!(first.link_rect, None);
+    assert!(!first.retained_only);
+    assert_eq!(first.copy_writes, 0);
+
+    let mut next = Tx::default();
+    next.cold_mut().scroll_stops.push("b".into());
+    next.cold_mut().title = Some("second".into());
+    crate::runtime::input::action::merge(&mut pending, next);
+    let merged = pending.cold().unwrap();
+    assert_eq!(std::ptr::from_ref(merged), address);
+    assert_eq!(merged.scroll_stops, ["a", "b"]);
+    assert_eq!(merged.title.as_deref(), Some("second"));
+    assert!(merged.urgent_frame);
+    assert!(merged.select_from_change);
+}
