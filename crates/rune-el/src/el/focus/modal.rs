@@ -12,6 +12,7 @@ impl El {
         rune_core::render_used::mark_layer_isolation(); self.handlers.modal = Some(ModalSpec {
             outside: click_outside,
             wheel_outside: false,
+            scroll_through: false,
             secondary_repost: None,
             scope: None,
             dismiss,
@@ -196,6 +197,18 @@ impl El {
         if let Some(m) = self.modal_mut() { m.wheel_outside = enabled; }
         self
     }
+    /// On a whole-window modal, pass wheel and trackpad scrolling to the built-in
+    /// scroll views beneath the modal, keeping its focus trap and pointer isolation.
+    /// Intended for a full-window inspection layer without scrollable controls.
+    /// Background wheel handlers stay blocked. Underlying dialogs and inert subtrees
+    /// still isolate their content. Ignored on scoped modals and non-modals.
+    ///
+    /// Set after [`El::modal`], [`El::modal_tx`] or [`El::modal_trap`]. Off by default.
+    pub fn modal_scroll_through(mut self, enabled: bool) -> Self {
+        if let Some(m) = self.modal_mut() { m.scroll_through = enabled; }
+        self
+    }
+
     /// Override whether a secondary press (right-click) outside this dismissible modal reposts
     /// to what lies beneath once the modal closes.
     ///

@@ -76,7 +76,14 @@ pub struct ElementInfo {
     pub text_color: Option<Color>,
     /// Resolved typography for text, rich text and text input elements.
     pub text_style: Option<ResolvedTextStyle>,
-    /// Padding plus border `[left, top, right, bottom]` in window points: text draws inside it.
+    /// Resolved layout padding in logical points, ordered `[left, top, right, bottom]`.
+    pub padding: [f32; 4],
+    /// Widest border side, snapped to device pixels and expressed in logical points.
+    pub border_width: f32,
+    /// Snapped border widths in logical points, ordered `[left, top, right, bottom]`.
+    /// Only borders with `El::border_layout` contribute to the inset.
+    pub border_widths: [f32; 4],
+    /// Padding plus layout border `[left, top, right, bottom]` in window points: text draws inside it.
     pub inset: [f32; 4],
     /// Authored margin `[left, top, right, bottom]` resolved to window points (`[0.0; 4]` on
     /// exiting or synthetic entries). Matches [`Self::inset`]'s edge order, with horizontal edges

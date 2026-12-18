@@ -55,14 +55,14 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let hits_before = self.hit.hits_len();
         let takes_overlay = n.vis_flags.hit();
-        if (takes_overlay || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit) || n.input.is_some() || n.role() == "textbox" || n.window_drag() != crate::el::WindowDrag::None || n.focus.get().is_some_and(|f| f.enabled)
+        let takes_input = (takes_overlay || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit) || n.input.is_some() || n.role() == "textbox" || n.window_drag() != crate::el::WindowDrag::None || n.focus.get().is_some_and(|f| f.enabled)
             || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
             || self.is_selectable(i)
             || self.is_line_widget_child(i)
             || (n.text().is_some_and(|t| !t.cold.links.is_empty() || t.cold.on_hover_offset.is_some()) && !self.is_text_hidden(i)))
             && !self.subtree_exiting(i)
-            && !n.inert() && effective_opacity > 0.001 && visible
-        {
+            && !n.inert() && effective_opacity > 0.001 && visible;
+        if takes_input {
             // Keep native overlay `.hit()` regions live behind an active modal (still gated by
             // `!inert`, `!exiting`, opacity, and visibility) so the OS/compositor keeps routing
             // pointer events to the overlay for modal controls and click-outside dismissal, while
@@ -136,13 +136,14 @@ impl RuntimeCore {
         // element with `pointer-events: none` does.
         let n = &self.tree.nodes[i];
         if (self.hit.hits_len() > hits_before
+            || (takes_input && !self.modal_member(i))
             || n.scroll.is_some()
             || n.above.is_some()
             || n.is_portal_surface()
             || n.vis_flags.raise()
             || n.sticky.is_some()
             || n.handlers.get().is_some_and(|h| h.edge_drags.is_some()))
-            && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible
+            && !self.subtree_exiting(i) && self.wheel_allowed(i) && effective_opacity > 0.001 && visible
         {
             let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_clip_of(&self.paint.inh_scratch[0]) };
             let r = if n.parent().is_some() {

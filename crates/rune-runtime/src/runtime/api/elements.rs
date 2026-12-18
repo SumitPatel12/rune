@@ -10,6 +10,13 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn elements(&self) -> Vec<ElementInfo> { self.core().elements() }
 
+    /// Read one presented tree node by its `MotionElement` ID.
+    /// Returns None for absent nodes and synthetic entries such as flight sources.
+    /// Parent indices still refer to the complete tree returned by [`Self::elements`].
+    pub fn element_info(&self, id: NodeId) -> Option<ElementInfo> {
+        self.core().element_info(id)
+    }
+
     /// Snapshot of the element paths rebuilt/repainted by the last commit and the damage
     /// rectangles redrawn by the last presented window frame (in logical window points).
     ///

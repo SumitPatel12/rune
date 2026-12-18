@@ -7,6 +7,108 @@ use crate::{
     ScrollSpec, Side, SwipeEdge, Tx, WheelEvent, col, el, row,
 };
 
+mod modal_scroll_through {
+    use crate::{Cx, El, Env, GesturePhase, Runtime, ScrollSpec, WheelEvent, col, el};
+
+    #[derive(Default)]
+    struct State {
+        enabled: bool,
+        inert: bool,
+        dialog: bool,
+        scoped: bool,
+        callbacks: usize,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut viewport = col()
+            .absolute(0.0, 0.0)
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_xy()
+            .child(
+                el()
+                    .key("content")
+                    .size(600.0, 600.0)
+                    .on_press(|s: &mut State| s.callbacks += 1)
+                    .on_secondary_press(|s: &mut State, _, _| s.callbacks += 1)
+                    .on_wheel(|s: &mut State, _, _| {
+                        s.callbacks += 1;
+                        true
+                    }),
+            );
+        if s.inert { viewport = viewport.inert(); }
+        let mut root = col().key("host").w_full().h_full().child(viewport);
+        if s.dialog {
+            root = root.child(
+                col()
+                    .absolute(100.0, 0.0)
+                    .size(100.0, 200.0)
+                    .modal_trap()
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(el().key("dialog-content").size(100.0, 600.0)),
+            );
+        }
+        let mut overlay = el()
+            .absolute(0.0, 0.0)
+            .size(200.0, 200.0)
+            .hit()
+            .modal(false, |s: &mut State| s.callbacks += 1);
+        if s.scoped { overlay = overlay.modal_scope("host"); }
+        if s.enabled { overlay = overlay.modal_scroll_through(true); }
+        root.child(overlay)
+    }
+
+    fn mount(s: State) -> Runtime<State> {
+        let mut rt = Runtime::new(s, view, (200.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn only_builtin_scrolling_passes_through() {
+        let mut rt = mount(State { enabled: true, ..State::default() });
+        rt.pointer_down(30.0, 30.0);
+        rt.pointer_up(30.0, 30.0);
+        rt.secondary_down(30.0, 30.0);
+        rt.secondary_up(30.0, 30.0);
+        rt.wheel(30.0, 30.0, -30.0);
+        rt.wheel_xy(30.0, 30.0, -20.0, 0.0);
+        rt.frame(0.016);
+        let pos = rt.presented("content").unwrap().0;
+        assert!(pos[0] < 0.0 && pos[1] < 0.0, "{pos:?}");
+        assert_eq!(rt.state.callbacks, 0);
+    }
+
+    #[test]
+    fn trackpad_respects_an_underlying_dialog() {
+        let mut rt = mount(State { enabled: true, dialog: true, ..State::default() });
+        for x in [30.0, 140.0] {
+            for phase in [GesturePhase::Began, GesturePhase::Moved, GesturePhase::Ended] {
+                rt.wheel_event(WheelEvent::new(0.0, -24.0).at(x, 30.0).precise(true).phase(phase));
+                rt.frame(0.016);
+            }
+        }
+        assert_eq!(rt.presented("content").unwrap().0[1], 0.0);
+        assert!(rt.presented("dialog-content").unwrap().0[1] < 0.0);
+        assert_eq!(rt.state.callbacks, 0);
+    }
+
+    #[test]
+    fn default_modal_scoped_modal_and_inert_viewport_block_wheel() {
+        for state in [
+            State::default(),
+            State { enabled: true, scoped: true, ..State::default() },
+            State { enabled: true, inert: true, ..State::default() },
+        ] {
+            let mut rt = mount(state);
+            rt.wheel_event(WheelEvent::new(0.0, -25.0).at(30.0, 30.0));
+            rt.frame(0.016);
+            assert_eq!(rt.presented("content").unwrap().0[1], 0.0);
+            assert_eq!(rt.state.callbacks, 0);
+        }
+    }
+}
+
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
     let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing scroll viewport {key}"))

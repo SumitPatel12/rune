@@ -117,6 +117,8 @@ const _: () = assert!(is_sorted_roles(&LANDMARK_ROLES) && is_sorted_roles(&PRESS
 #[doc(hidden)] pub struct ModalScope {
     #[doc(hidden)] pub layers: Vec<ActiveModal>,
     #[doc(hidden)] pub members: Box<[bool]>,
+    /// Wheel-only members behind a full-window inspector. Never used for input dispatch.
+    #[doc(hidden)] pub scroll_underlay: Option<Box<[bool]>>,
     /// Nodes blocked by the topmost active non-menu modal scope beneath an open menu modal
     /// (e.g. the frontmost dialog under an open menu), so `blocked_only_by_menu_modal` keeps
     /// what is behind that dialog out without letting shadowed rear dialogs block the front one.
@@ -653,7 +655,20 @@ impl ModalScope {
             &is_exiting,
             &is_unmounted,
         );
+        let scroll_underlay = window_modal.filter(|&w| {
+            layers.len() == 1 && nodes[w].handlers.modal.as_ref().is_some_and(|m| {
+                m.scroll_through && m.scope.is_none()
+            })
+        }).map(|_| {
+            all.retain(|&(i, _)| !members[i]);
+            let mut under = query::members_for(nodes, &all, &paint_pos, &is_exiting, &is_unmounted);
+            for (i, slot) in under.iter_mut().enumerate() {
+                *slot &= !members[i] && !nodes[i].inert();
+            }
+            under.into_boxed_slice()
+        });
         Some(Self {
+            scroll_underlay,
             layers,
             members: members.into_boxed_slice(),
             outer_non_menu_blocked,

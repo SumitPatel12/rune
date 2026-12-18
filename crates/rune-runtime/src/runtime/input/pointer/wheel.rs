@@ -87,7 +87,7 @@ impl RuntimeCore {
         };
         let mut handed = false;
         while let Some(i) = at {
-            if self.is_scroll_viewport(i, horizontal)
+            if self.is_wheel_viewport(i, horizontal)
                 && self.node_overscroll(i, horizontal).stops_chaining()
             {
                 return true;
@@ -118,9 +118,10 @@ impl RuntimeCore {
         horizontal: bool,
         has_room: impl Fn(usize, &ScrollState) -> bool,
     ) -> Option<NodeId> {
+        let underlay = self.starts_in_underlay(at);
         let mut handed = false;
         while let Some(i) = at {
-            if self.is_scroll_viewport(i, horizontal) {
+            if self.is_wheel_viewport(i, horizontal) && self.in_scroll_layer(i, underlay) {
                 if self
                     .scroll
                     .scrolls
@@ -164,7 +165,8 @@ impl RuntimeCore {
                 .iter()
                 .position(|n| n.named(key) && within(&n.path, scope))
             {
-                return (!self.subtree_exiting(i) && self.allowed(i)).then_some(i);
+                return (!self.subtree_exiting(i) && self.wheel_allowed(i)
+                    && self.in_scroll_layer(i, self.starts_in_underlay(Some(from)))).then_some(i);
             }
             at = self.tree.nodes[a].parent();
         }
@@ -272,7 +274,7 @@ impl RuntimeCore {
                 self.tree
                     .node_index
                     .get(&id)
-                    .is_some_and(|&i| self.is_scroll_viewport(i, false))
+                    .is_some_and(|&i| self.is_wheel_viewport(i, false))
             })
         {
             return None;
@@ -286,7 +288,7 @@ impl RuntimeCore {
             let n = &self.tree.nodes[i];
             if n.scroll.is_some()
                 && !self.subtree_exiting(i)
-                && self.allowed(i)
+                && self.wheel_allowed(i)
                 && let Some(st) = self.scroll.scrolls.get(&n.id)
             {
                 if n.scroll_axes == crate::el::ScrollAxes::X && n.scroll_edges.x_wheel {
@@ -370,7 +372,7 @@ impl RuntimeCore {
             crate::Mods::default(),
             phased,
             momentum,
-            crate::runtime::gesture_dispatch::WheelStart::Unknown,
+            self.underlay_wheel_start(x, y, crate::runtime::gesture_dispatch::WheelStart::Unknown),
         );
     }
 
@@ -586,7 +588,7 @@ impl RuntimeCore {
                 self.tree
                     .node_index
                     .get(id)
-                    .is_some_and(|&i| self.is_scroll_viewport(i, false))
+                    .is_some_and(|&i| self.is_wheel_viewport(i, false))
             });
         let picked = held
             .map(|id| (id, true))

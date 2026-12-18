@@ -439,6 +439,7 @@ impl El {
         self.handlers.modal = Some(ModalSpec {
             outside: click_outside,
             wheel_outside: false,
+            scroll_through: false,
             secondary_repost: None,
             scope: None,
             dismiss: Some(dismiss.0),

@@ -71,9 +71,23 @@ use super::*;
     if non_menu.is_empty() {
         return None;
     }
-    let mut nm_members = if let Some(w) = pick_top_window_modal(
+    let mut blocked = members_for(nodes, &non_menu, paint_pos, is_exiting, is_unmounted);
+    for slot in &mut blocked { *slot = !*slot; }
+    Some(blocked.into_boxed_slice())
+}
+
+/// Reachability for a subset of the live modals, with the same whole-window
+/// precedence, portal ownership and per-host isolation as the active scope.
+pub(super) fn members_for(
+    nodes: &[Node],
+    modals: &[(usize, Option<usize>)],
+    paint_pos: &impl Fn(usize) -> usize,
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> Vec<bool> {
+    let mut members = if let Some(w) = pick_top_window_modal(
         nodes,
-        &non_menu,
+        modals,
         paint_pos,
         is_exiting,
         is_unmounted,
@@ -82,16 +96,15 @@ use super::*;
     } else {
         vec![true; nodes.len()]
     };
-    for (h, m) in resolve_modals_by_host(nodes, &non_menu, paint_pos, is_exiting, is_unmounted) {
-        if !nm_members[h] || !nm_members[m] { continue; }
+    for (h, m) in resolve_modals_by_host(nodes, modals, paint_pos, is_exiting, is_unmounted) {
+        if !members[h] || !members[m] { continue; }
         let own = build_own_mask(nodes, m, is_exiting, is_unmounted);
         let host_nodes = build_host_mask(nodes, h, &own, is_exiting, is_unmounted);
-        for (slot, &blocked) in nm_members.iter_mut().zip(host_nodes.iter()) {
+        for (slot, &blocked) in members.iter_mut().zip(host_nodes.iter()) {
             if blocked { *slot = false; }
         }
     }
-    for slot in &mut nm_members { *slot = !*slot; }
-    Some(nm_members.into_boxed_slice())
+    members
 }
 
 impl focus_machine::KeyboardState {

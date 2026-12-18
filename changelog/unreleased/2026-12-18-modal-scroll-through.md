@@ -1,0 +1,1 @@
+- **`El::modal_scroll_through(true)` lets full-window inspectors scroll the views underneath.** Wheel and trackpad deltas reach built-in scroll views while the inspector retains focus and pointer input. Background wheel handlers stay blocked, and lower dialogs and inert subtrees keep their isolation.

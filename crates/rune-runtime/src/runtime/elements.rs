@@ -134,6 +134,15 @@ impl RuntimeCore {
     pub fn elements(&self) -> Vec<ElementInfo> {
         #[cfg(any(test, feature = "test-helpers"))]
         ELEMENTS_BUILDS.with(|c| c.set(c.get() + 1));
+        self.element_range(0..self.tree.nodes.len(), true)
+    }
+
+    pub fn element_info(&self, id: NodeId) -> Option<ElementInfo> {
+        let i = *self.tree.node_index.get(&id)?;
+        self.element_range(i..i + 1, false).pop()
+    }
+
+    fn element_range(&self, range: std::ops::Range<usize>, include_synthetic: bool) -> Vec<ElementInfo> {
         fn intent(n: &Node) -> u32 {
             n.live.iter().filter(|b| b.enter.is_none()).fold(0, |bits, b| bits | match b.property {
                 crate::live::Property::Offset => 1,
@@ -155,6 +164,7 @@ impl RuntimeCore {
                 self.tree.nodes
                     .iter()
                     .enumerate()
+                    .skip(range.start).take(range.len())
                     .filter_map(|(i, n)| {
                         let p = self.scene.presented(n.id)?;
                         let exiting = self.subtree_exiting(i);
@@ -284,6 +294,14 @@ impl RuntimeCore {
                         } else {
                             ([0.0; 4], None)
                         };
+                        let inset = self.tree.tables.node_inset(n);
+                        let [top, right, bottom, left] = crate::runtime::commit::device::border_widths(&n.vis, s);
+                        let border_widths = [left, top, right, bottom];
+                        let padding = if n.vis.border_layout {
+                            std::array::from_fn(|i| (inset[i] - border_widths[i]).max(0.0))
+                        } else {
+                            inset
+                        };
                         Some(ElementInfo {
                             trace_name: n.trace_name,
                             trace_namespace: n.trace_namespace,
@@ -339,7 +357,10 @@ impl RuntimeCore {
                                     italic: spec.style.italic,
                                 }
                             }),
-                            inset: self.tree.tables.node_inset(n),
+                            inset,
+                            padding,
+                            border_width: border_widths.into_iter().fold(0.0, f32::max),
+                            border_widths,
                             margin: layout_info.0,
                             layout: layout_info.1,
                             memo: inspect::innermost_memo(&self.tree.nodes, i),
@@ -389,6 +410,7 @@ impl RuntimeCore {
                     })
                     .collect()
             });
+        if !include_synthetic { return elements; }
         for f in self.motion.flights() {
             let r = if self.reduced_motion { f.source } else { f.presented };
             let c = if self.reduced_motion { f.source_clip } else { f.clip };
@@ -402,7 +424,7 @@ impl RuntimeCore {
                 key: Some(path.clone()), test_id: None, path, role: "text", label: None, accessible_name: None, text: None,
                 rect: [r.x, r.y, r.w, r.h], target: [t.x, t.y, t.w, t.h],
                 opacity: f.source_alpha, layer_opacity: 1.0, scale: 1.0, blur: 0.0, backdrop_blur: 0.0, radius: 0.0, fill: Color::TRANSPARENT, effective_fill: None, border_color: None, text_color: None, text_style: None,
-                inset: [0.0; 4], margin: [0.0; 4], layout: None, memo: None, text_size: None, wrap: false, truncate: false, text_cut: false, clips: false, scroll_axes: [false, false], raised: false,
+                padding: [0.0; 4], border_width: 0.0, border_widths: [0.0; 4], inset: [0.0; 4], margin: [0.0; 4], layout: None, memo: None, text_size: None, wrap: false, truncate: false, text_cut: false, clips: false, scroll_axes: [false, false], raised: false,
                 hover: 0.0, press: 0.0, moving: true, parent: None,
                 visible: [r.x.max(c[0]), r.y.max(c[1]), (r.edges()[2].min(c[2]) - r.x.max(c[0])).max(0.0),
                     (r.edges()[3].min(c[3]) - r.y.max(c[1])).max(0.0)],

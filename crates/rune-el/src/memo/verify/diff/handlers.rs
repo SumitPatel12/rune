@@ -549,6 +549,7 @@ fn diff_handlers_rare(
                 ma.dismiss.is_some() == mb.dismiss.is_some()
                     && ma.outside == mb.outside
                     && ma.wheel_outside == mb.wheel_outside
+                    && ma.scroll_through == mb.scroll_through
                     && ma.secondary_repost == mb.secondary_repost
                     && ma.scope == mb.scope
             }

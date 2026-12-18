@@ -1,0 +1,1 @@
+- **`ElementInfo` reports padding and border widths separately.** Inspect resolved `padding`, device-snapped `border_widths` per edge and the widest `border_width` in logical points. Only `border_layout()` adds the border to `inset`.

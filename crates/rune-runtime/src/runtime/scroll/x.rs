@@ -388,6 +388,7 @@ impl RuntimeCore {
         start: crate::runtime::gesture_dispatch::WheelStart,
     ) {
         let (x, y) = (ev.x, ev.y);
+        let start = self.underlay_wheel_start(x, y, start);
         if !ev.dx.is_finite() { ev.dx = 0.0; }
         if !ev.dy.is_finite() { ev.dy = 0.0; }
         let (dx, dy) = shift_scroll_delta(ev);
@@ -624,7 +625,7 @@ impl RuntimeCore {
             self.tree
                 .node_index
                 .get(id)
-                .is_some_and(|&i| self.is_scroll_viewport(i, true))
+                .is_some_and(|&i| self.is_wheel_viewport(i, true))
         });
         let Some(id) = latched.or_else(|| self.scroll_at_axis_from(x, y, true, start)) else {
             self.wheel_input_begins();

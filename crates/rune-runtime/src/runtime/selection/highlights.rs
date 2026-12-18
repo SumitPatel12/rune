@@ -357,7 +357,7 @@ impl RuntimeCore {
                     material_fallback: false,
                     border_color: None,
                     description: None,
-                    inset: [0.0; 4], margin: [0.0; 4], layout: None, memo: None,
+                    padding: [0.0; 4], border_width: 0.0, border_widths: [0.0; 4], inset: [0.0; 4], margin: [0.0; 4], layout: None, memo: None,
                     text_size: None,
                     wrap: false,
                     truncate: false,

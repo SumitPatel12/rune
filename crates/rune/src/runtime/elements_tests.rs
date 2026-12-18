@@ -60,6 +60,32 @@ fn element_info_reports_description_separately_from_help() {
 }
 
 #[test]
+fn element_info_separates_padding_from_overlay_and_layout_borders() {
+    let mut rt = Runtime::new((), |_, _| {
+        let panel = || el().size(80.0, 40.0).pl(6.0).pt(7.0).pr(8.0).pb(9.0)
+            .border_sides([0.25, 1.25, 2.0, 0.0], RED);
+        col().child(panel().key("overlay")).child(panel().key("layout").border_layout())
+    }, (200.0, 200.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let mut motion = Vec::new();
+    rt.motion_elements(&mut motion);
+    let id = motion.iter().find(|m| rt.element_path(m.id).is_some_and(|(_, key)| key == Some("layout"))).unwrap().id;
+    let single = rt.element_info(id).unwrap();
+    assert_eq!(single.path, info(&elements, "layout").path);
+    assert_eq!(single.padding, info(&elements, "layout").padding);
+    let overlay = info(&elements, "overlay");
+    let layout = info(&elements, "layout");
+    for panel in [overlay, layout] {
+        assert_eq!(panel.padding, [6.0, 7.0, 8.0, 9.0]);
+        assert_eq!(panel.border_widths, [0.0, 0.5, 1.0, 2.0]);
+        assert_eq!(panel.border_width, 2.0);
+    }
+    assert_eq!(overlay.inset, overlay.padding);
+    assert_eq!(layout.inset, [6.0, 7.5, 9.0, 11.0]);
+}
+
+#[test]
 fn element_info_reports_border_color_only_when_bordered() {
     let view = |_: &(), _: &mut Cx<()>| {
         col().key("root").size(300.0, 200.0)

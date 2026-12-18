@@ -2,8 +2,13 @@
 use super::*;
 
 #[doc(hidden)] pub fn border(style: &mut CompactStyle, vis: &Visual, scale: f32) {
+    style.set_border(border_widths(vis, scale));
+}
+
+/// Snapped logical widths in the CSS order used by both Visual and CompactStyle.
+pub(crate) fn border_widths(vis: &Visual, scale: f32) -> [f32; 4] {
     let sides = vis.border_sides.unwrap_or([vis.border_width(); 4]);
-    style.set_border(sides.map(|w| crate::runtime::paint::state::pixel_snap::line_width(w * scale) / scale));
+    sides.map(|w| crate::runtime::paint::state::pixel_snap::line_width(w * scale) / scale)
 }
 
 #[doc(hidden)] pub fn disc(style: &mut CompactStyle, [ascent, descent, line]: [f32; 3], scale: f32) {

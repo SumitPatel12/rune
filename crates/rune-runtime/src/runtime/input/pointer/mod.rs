@@ -19,6 +19,7 @@ use super::*;
 #[doc(hidden)] pub use warmup::InputWarmupScratch;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use warmup::WarmupStage;
+mod underlay;
 #[doc(hidden)] pub mod wheel;
 
 /// How far (points, per axis) a mouse or pen press may travel and still count as a click

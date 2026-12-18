@@ -197,6 +197,7 @@ impl crate::cold::Empty for FocusSpec {
     pub dismiss: Option<PressFn>,
     pub outside: bool,
     pub wheel_outside: bool,
+    pub scroll_through: bool,
     pub secondary_repost: Option<bool>,
     pub scope: Option<String>,
 }
