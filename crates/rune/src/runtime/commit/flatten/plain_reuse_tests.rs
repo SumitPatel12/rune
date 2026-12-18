@@ -926,3 +926,42 @@ fn plain_reuse_marks_frame_damage_rebuilt_without_repaint_or_memo_reuse_count() 
         dmg.repainted
     );
 }
+
+#[cfg(feature = "text-selection")]
+#[test]
+fn selectable_plain_leaf_reuses_only_matching_text_and_selection_flags() {
+    fn view(state: &(bool, &'static str, bool), _: &mut Cx<(bool, &'static str, bool)>) -> El {
+        col().selection_enabled(state.2).child(text(state.1).key("line").selectable(state.0))
+    }
+
+    let env = Env::new(true, 1.0);
+    let mut rt = Runtime::new((true, "first", true), view, (320., 160.), env);
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.);
+    for (enabled, content, scope, hits) in [
+        (true, "first", true, 1),
+        (false, "first", true, 0),
+        (true, "first", true, 0),
+        (true, "second", true, 0),
+        (true, "second", true, 1),
+        (true, "second", false, 0),
+        (true, "second", true, 0),
+    ] {
+        reset_plain_slot_reuse_hits();
+        rt.update(|s, tx| {
+            tx.instant();
+            *s = (enabled, content, scope);
+        });
+        rt.frame(1. / 60.);
+        assert_eq!(plain_slot_reuse_hits(), hits);
+        let mut fresh = Runtime::new((enabled, content, scope), view, (320., 160.), env);
+        fresh.frame(0.);
+        assert_full_parity(&rt, &fresh, content);
+    }
+    reset_plain_slot_reuse_hits();
+    rt.update(|_, tx| tx.select_all_text("line"));
+    rt.frame(1. / 60.);
+    assert_eq!(plain_slot_reuse_hits(), 1);
+    assert_eq!(rt.selected_text().as_deref(), Some("second"));
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
+}

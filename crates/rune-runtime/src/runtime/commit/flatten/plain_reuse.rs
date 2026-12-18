@@ -151,8 +151,7 @@ fn plain_text_eq(
         || !old_t.spans.is_empty()
         || *redacted
         || old_t.redacted
-        || *selectable
-        || old_t.selectable
+        || *selectable != old_t.selectable
         || *reveal >= 0.0
         || old_t.reveal >= 0.0
         || new_t.has_display_projection()
