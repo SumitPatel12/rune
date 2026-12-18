@@ -134,12 +134,15 @@ impl RuntimeCore {
     pub fn elements(&self) -> Vec<ElementInfo> {
         #[cfg(any(test, feature = "test-helpers"))]
         ELEMENTS_BUILDS.with(|c| c.set(c.get() + 1));
-        self.element_range(0..self.tree.nodes.len(), true)
+        let count = self.tree.nodes.len();
+        let mut elements = Vec::with_capacity(count + self.motion.flights().len());
+        self.visit_elements(0..count, &mut |node| elements.push(node));
+        self.finish_elements(elements)
     }
 
     pub fn element_info(&self, id: NodeId) -> Option<ElementInfo> {
         let i = *self.tree.node_index.get(&id)?;
-        let mut info = self.element_range(i..i + 1, false).pop()?;
+        let mut info = self.single_element(i)?;
         // A raw tree index can differ from the index in the presented snapshot.
         let parent = std::iter::successors(info.parent, |&j| self.tree.nodes[j].parent())
             .find(|&j| self.scene.presented(self.tree.nodes[j].id).is_some());
@@ -150,12 +153,18 @@ impl RuntimeCore {
 
     pub fn motion_element_info(&self, motion: &MotionElement) -> Option<ElementInfo> {
         let i = *self.tree.node_index.get(&motion.id)?;
-        let mut info = self.element_range(i..i + 1, false).pop()?;
+        let mut info = self.single_element(i)?;
         info.parent = motion.parent.map(|j| j as usize);
         Some(info)
     }
 
-    fn element_range(&self, range: std::ops::Range<usize>, include_synthetic: bool) -> Vec<ElementInfo> {
+    fn single_element(&self, i: usize) -> Option<ElementInfo> {
+        let mut info = None;
+        self.visit_elements(i..i + 1, &mut |node| info = Some(node));
+        info
+    }
+
+    fn visit_elements(&self, range: std::ops::Range<usize>, visit: &mut dyn FnMut(ElementInfo)) {
         fn intent(n: &Node) -> u32 {
             n.live.iter().filter(|b| b.enter.is_none()).fold(0, |bits, b| bits | match b.property {
                 crate::live::Property::Offset => 1,
@@ -169,11 +178,12 @@ impl RuntimeCore {
             || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::PRESENCE_OPACITY) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_PRESS_SCALE_Y) || store.is_animating(id, P_HOVER_SCALE) || store.is_animating(id, P_GROUP_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
             || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || store.is_animating(id, P_ROTATE_Y) || store.is_animating(id, P_ROTATE_X) || paint_pose_springing(store, id)
             || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion);
-        let sel_ranges = self.selection_ranges();
+        let mut sel_ranges = None;
         let menu_held = self.menu_held_input();
         let sem_view = self.semantic_view();
-        let mut elements: Vec<ElementInfo> =
-            crate::runtime::semantic::hooks::with_accessible_name_lookup(sem_view, |accessible_name| {
+        crate::runtime::semantic::hooks::with_accessible_name_lookup(
+            sem_view,
+            |accessible_name| {
                 self.tree.nodes
                     .iter()
                     .enumerate()
@@ -415,7 +425,8 @@ impl RuntimeCore {
                             help: (!secure).then(|| self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned())).flatten(),
                             description: (!secure).then(|| n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned)).flatten(),
                             selected: n.text().filter(|t| t.selectable && !secure).and_then(|t| {
-                                let (a, b) = selectable::range_in(&sel_ranges, i)?;
+                                let ranges = sel_ranges.get_or_insert_with(|| self.selection_ranges());
+                                let (a, b) = selectable::range_in(ranges, i)?;
                                 t.copy_slice(a as u32, b as u32)
                             }),
                             level: n.a11y.level,
@@ -429,9 +440,12 @@ impl RuntimeCore {
                                 && n.vis.border_width() == 0.0 && n.vis.shadows.is_empty() && n.text().is_none() && n.vis.icon.is_none(),
                         })
                     })
-                    .collect()
-            });
-        if !include_synthetic { return elements; }
+                    .for_each(visit)
+            },
+        );
+    }
+
+    fn finish_elements(&self, mut elements: Vec<ElementInfo>) -> Vec<ElementInfo> {
         // Only a partial presentation needs a map. A skipped node passes down
         // its nearest presented ancestor, just as motion_elements does.
         if elements.len() != self.tree.nodes.len() {

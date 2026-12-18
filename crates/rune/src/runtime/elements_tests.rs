@@ -146,6 +146,24 @@ fn motion_details_use_presented_parents_and_preserve_secure_redaction() {
 }
 
 #[test]
+fn single_element_details_follow_selection_and_return_none_after_removal() {
+    let mut rt = Runtime::new(true, |&show, _| {
+        if show { col().child(text("selected").key("item").selectable(true)) } else { col() }
+    }, (300.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.select_all_text("item"));
+    rt.frame(0.0);
+    let mut motion = Vec::new();
+    rt.motion_elements(&mut motion);
+    let item = motion.iter().find(|m| rt.element_path(m.id).is_some_and(|(_, key)| key == Some("item"))).unwrap();
+    assert_eq!(rt.motion_element_info(item).unwrap().selected.as_deref(), Some("selected"));
+    assert_eq!(rt.element_info(item.id).unwrap().selected, info(&rt.elements(), "item").selected);
+    rt.update(|show, tx| { tx.instant(); *show = false; });
+    rt.frame(0.0);
+    assert!(rt.element_info(item.id).is_none());
+}
+
+#[test]
 fn element_info_reports_border_color_only_when_bordered() {
     let view = |_: &(), _: &mut Cx<()>| {
         col().key("root").size(300.0, 200.0)
