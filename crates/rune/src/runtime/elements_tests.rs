@@ -117,6 +117,35 @@ fn element_info_excludes_virtual_spacers_from_padding() {
 }
 
 #[test]
+fn motion_details_use_presented_parents_and_preserve_secure_redaction() {
+    let mut rt = Runtime::new((), |_, _| {
+        col().child(text("public")).child(col().secure().key("private")
+            .child(text("secret").key("child").label("sensitive").help("sensitive")))
+    }, (300.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut motion = Vec::new();
+    rt.motion_elements(&mut motion);
+    let nodes = rt.elements();
+    let mut found = false;
+    for (i, m) in motion.iter().enumerate() {
+        let node = rt.motion_element_info(m).unwrap();
+        assert_eq!(node.parent, nodes[i].parent);
+        assert_eq!(node.parent, rt.element_info(m.id).unwrap().parent);
+        assert!(node.parent.is_none_or(|p| p < i));
+        assert_eq!(node.rect, m.rect);
+        assert_eq!(node.visible, m.visible);
+        if node.key.as_deref() == Some("child") {
+            found = true;
+            assert!(m.is(crate::MotionElement::SECURE));
+            assert_eq!(m.text_hash, 0);
+            assert!(node.text.is_none() && node.label.is_none() && node.help.is_none());
+            assert!(node.trace_name.is_none() && node.trace_namespace.is_none());
+        }
+    }
+    assert!(found);
+}
+
+#[test]
 fn element_info_reports_border_color_only_when_bordered() {
     let view = |_: &(), _: &mut Cx<()>| {
         col().key("root").size(300.0, 200.0)

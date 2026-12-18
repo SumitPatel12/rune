@@ -779,7 +779,7 @@ impl RuntimeCore {
                     focus_visible: self.kbd.focus.keyboard() && focused == Some(k),
                     hover: if hovered == Some(k) { 1.0 } else { 0.0 },
                     press: if pressed == Some(k) { 1.0 } else { 0.0 },
-                    parent: Some(i),
+                    parent: Some(at),
                     caret: None,
                     edit_range: None,
                     preedit_range: None,

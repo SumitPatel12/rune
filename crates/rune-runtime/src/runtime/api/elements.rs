@@ -13,8 +13,16 @@ impl<S: 'static> Runtime<S> {
     /// Read one presented tree node by its `MotionElement` ID.
     /// Returns None for absent nodes and synthetic entries such as flight sources.
     /// Parent indices still refer to the complete tree returned by [`Self::elements`].
+    /// When walking a motion snapshot use [`Self::motion_element_info`] to avoid
+    /// counting presented nodes preceding this element's parent.
     pub fn element_info(&self, id: NodeId) -> Option<ElementInfo> {
         self.core().element_info(id)
+    }
+
+    /// Read the details of a node from the current frame's [`Self::motion_elements`].
+    /// Reuses the supplied snapshot's parent index. Refresh the snapshot after a frame.
+    pub fn motion_element_info(&self, motion: &MotionElement) -> Option<ElementInfo> {
+        self.core().motion_element_info(motion)
     }
 
     /// Snapshot of the element paths rebuilt/repainted by the last commit and the damage

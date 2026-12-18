@@ -139,7 +139,20 @@ impl RuntimeCore {
 
     pub fn element_info(&self, id: NodeId) -> Option<ElementInfo> {
         let i = *self.tree.node_index.get(&id)?;
-        self.element_range(i..i + 1, false).pop()
+        let mut info = self.element_range(i..i + 1, false).pop()?;
+        // A raw tree index can differ from the index in the presented snapshot.
+        let parent = std::iter::successors(info.parent, |&j| self.tree.nodes[j].parent())
+            .find(|&j| self.scene.presented(self.tree.nodes[j].id).is_some());
+        info.parent = parent.map(|j| self.tree.nodes[..j].iter()
+            .filter(|n| self.scene.presented(n.id).is_some()).count());
+        Some(info)
+    }
+
+    pub fn motion_element_info(&self, motion: &MotionElement) -> Option<ElementInfo> {
+        let i = *self.tree.node_index.get(&motion.id)?;
+        let mut info = self.element_range(i..i + 1, false).pop()?;
+        info.parent = motion.parent.map(|j| j as usize);
+        Some(info)
     }
 
     fn element_range(&self, range: std::ops::Range<usize>, include_synthetic: bool) -> Vec<ElementInfo> {
@@ -311,8 +324,8 @@ impl RuntimeCore {
                             padding[axis + 2] = v.pad_end();
                         }
                         Some(ElementInfo {
-                            trace_name: n.trace_name,
-                            trace_namespace: n.trace_namespace,
+                            trace_name: if secure { None } else { n.trace_name },
+                            trace_namespace: if secure { None } else { n.trace_namespace },
                             loop_phase: self.motion.loop_track(n.id).map(|l| {
                                 if l.held(self.reduced_motion) && !l.is_finite() { 0.0 }
                                 else { l.phase(self.scene.store().node_time(n.id)) }
@@ -419,6 +432,22 @@ impl RuntimeCore {
                     .collect()
             });
         if !include_synthetic { return elements; }
+        // Only a partial presentation needs a map. A skipped node passes down
+        // its nearest presented ancestor, just as motion_elements does.
+        if elements.len() != self.tree.nodes.len() {
+            let mut indices = Vec::with_capacity(self.tree.nodes.len());
+            let mut next = 0;
+            for n in &self.tree.nodes {
+                let parent = n.parent().and_then(|j| indices[j]);
+                indices.push(if self.scene.presented(n.id).is_some() {
+                    elements[next].parent = parent;
+                    next += 1;
+                    Some(next - 1)
+                } else {
+                    parent
+                });
+            }
+        }
         for f in self.motion.flights() {
             let r = if self.reduced_motion { f.source } else { f.presented };
             let c = if self.reduced_motion { f.source_clip } else { f.clip };
