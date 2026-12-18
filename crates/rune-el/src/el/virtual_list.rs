@@ -572,7 +572,8 @@ impl VirtualList {
         }));
     }
 
-    /// Hashes `self.keys[range]` identically to `<[RowKey] as Hash>::hash`.
+    /// Hashes the logical row identities for selection and incremental copy.
+    /// Eager lists hash identically to `<[RowKey] as Hash>::hash`.
     #[inline]
     #[doc(hidden)] pub fn hash_key_range(
         &self,
@@ -585,13 +586,19 @@ impl VirtualList {
             hasher.write_usize(0);
             return;
         }
+        // Visiting a previously unmounted row fills an empty slot without changing
+        // the document. The version covers the mapping, including unvisited rows.
+        if self.lazy_keys {
+            (self.keys_version, self.keys.len(), start, end).hash(hasher);
+            return;
+        }
         hasher.write_usize(end - start + 1);
         for i in start..=end {
             self.keys[i].hash(hasher);
         }
     }
 
-    /// Computes an `FxHasher` digest of `self.keys[range]`, matching `hash_keys(&keys[range])`.
+    /// Computes an `FxHasher` digest of the logical row identities in `range`.
     #[inline]
     #[doc(hidden)] pub fn hash_keys_range(&self, range: std::ops::RangeInclusive<usize>) -> u64 {
         use std::hash::Hasher as _;

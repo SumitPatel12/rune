@@ -242,3 +242,122 @@ fn an_unseen_row_supports_selection_and_keyed_offsets() {
     until_idle(&mut rt);
     assert!(visible(&rt).iter().any(|(key, _)| key == "r12500"));
 }
+mod indexed_selection {
+    use super::until_idle;
+    use rune::{
+        Cx, El, Env, GrowthSpec, Key, KeyEvent, Mods, Runtime, ScrollSpec, SelectionCopyBudget,
+        SelectionCopyStep, col, text,
+    };
+
+    fn document(caret: bool) -> Runtime<bool> {
+        fn view(caret: &bool, _: &mut Cx<bool>) -> El {
+            let list = col()
+                .key("rows")
+                .w_full()
+                .growth(GrowthSpec::default())
+                .selection_group(!*caret)
+                .virtual_overscan(0., 0.)
+                .virtual_rows(
+                    100,
+                    24.,
+                    |_: &bool, i| format!("r{i}").into(),
+                    |_: &bool, i| {
+                        col()
+                            .w_full()
+                            .h(24.)
+                            .child(text(format!("item {i}")).key("body").selectable(true))
+                    },
+                )
+                .virtual_rows_version(1)
+                .virtual_row_index(|_: &bool, key| key.strip_prefix('r')?.parse().ok());
+            let doc = if *caret {
+                col()
+                    .key("doc")
+                    .w_full()
+                    .selection_group(true)
+                    .caret_browsing(true)
+                    .child(list)
+            } else {
+                list
+            };
+            col().w_full().h_full().child(
+                col()
+                    .key("scroll")
+                    .size(280., 120.)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(doc),
+            )
+        }
+        let mut rt = Runtime::new(caret, view, (280., 140.), Env::new(true, 1.));
+        rt.frame(0.);
+        until_idle(&mut rt);
+        rt
+    }
+
+    #[test]
+    fn document_end_seeks_an_unvisited_row() {
+        let mut rt = document(true);
+        assert!(rt.find("r99").is_none());
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(0.);
+        let mac = cfg!(target_os = "macos");
+        rt.key(KeyEvent {
+            key: if mac { Key::Down } else { Key::End },
+            mods: Mods {
+                cmd: mac,
+                ctrl: !mac,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.);
+        assert!(rt.find("r99").is_some());
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.);
+        assert_eq!(rt.selected_text().as_deref(), Some("9"));
+    }
+
+    #[test]
+    fn scrolling_to_an_unvisited_row_preserves_an_in_progress_copy() {
+        let mut rt = document(false);
+        rt.update(|_, tx| tx.select_all_text("rows"));
+        until_idle(&mut rt);
+        let mut job = rt.begin_selection_copy().expect("selection");
+        let budget = SelectionCopyBudget::rows(10);
+        assert!(matches!(
+            rt.step_selection_copy(&mut job, budget),
+            SelectionCopyStep::Pending(_)
+        ));
+        rt.update(|_, tx| {
+            tx.instant();
+            tx.scroll_key_to("r50", 0.);
+        });
+        until_idle(&mut rt);
+        assert!(rt.find("r50").is_some());
+        for _ in 0..12 {
+            match rt.step_selection_copy(&mut job, budget) {
+                SelectionCopyStep::Pending(_) => {}
+                SelectionCopyStep::Invalidated(reason) => panic!("copy invalidated: {reason:?}"),
+                SelectionCopyStep::Complete(result) => {
+                    let expected = (0..100)
+                        .map(|i| format!("item {i}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert_eq!(result.text(), expected);
+                    return;
+                }
+            }
+        }
+        panic!("copy never finished");
+    }
+}

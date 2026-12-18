@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use crate::runtime::selectable::virtual_selection::incremental_copy::{
     SelectionCopyBudget, SelectionCopyInvalidated, SelectionCopyProgress, SelectionCopyResult,
-    SelectionCopyStep, copy_keys_hash,
+    SelectionCopyStep,
 };
 use crate::runtime::selectable::{CopyJoin, SelectedText, TextSelection};
 use crate::runtime::{RuntimeCore, ViewDriver};
@@ -128,7 +128,7 @@ impl RuntimeCore {
             last_row_key: v.keys[r1].as_str().into(),
             group_path: v.selection.scope.group_path.as_deref().map(Box::<str>::from),
             total_rows: r1 - r0 + 1,
-            keys_hash: copy_keys_hash(v, r0, r1),
+            keys_hash: v.hash_keys_range(r0..=r1),
             doc_copy_revision,
             last_validated_commit: self.commit.commits,
             cached_r0: r0,
@@ -169,7 +169,7 @@ impl RuntimeCore {
             };
             if r0 > r1
                 || r1 - r0 + 1 != st.total_rows
-                || copy_keys_hash(v, r0, r1) != st.keys_hash
+                || v.hash_keys_range(r0..=r1) != st.keys_hash
                 || self
                     .tree
                     .virtual_document_copy_provider(list_node)

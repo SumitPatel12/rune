@@ -53,7 +53,7 @@ impl RuntimeCore {
             || r1 - r0 + 1 != st.total_rows
             || (!first_in_list && r0 != 0)
             || (!last_in_list && r1 + 1 != v.keys.len())
-            || super::copy_keys_hash(v, r0, r1) != st.keys_hash
+            || v.hash_keys_range(r0..=r1) != st.keys_hash
         {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         }
@@ -105,7 +105,7 @@ impl RuntimeCore {
                 || r1 - r0 + 1 != seg.total_rows
                 || (!seg.first_in_list && r0 != 0)
                 || (!seg.last_in_list && r1 + 1 != v.keys.len())
-                || super::copy_keys_hash(v, r0, r1) != seg.keys_hash
+                || v.hash_keys_range(r0..=r1) != seg.keys_hash
             {
                 return Err(SelectionCopyInvalidated::VirtualKeysChanged);
             }

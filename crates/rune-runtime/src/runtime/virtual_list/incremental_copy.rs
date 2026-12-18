@@ -12,16 +12,6 @@ use super::{EndRef, MAX_VIRTUAL_COPY_BYTES, MAX_VIRTUAL_COPY_ROWS};
 use crate::runtime::selectable::{CopyJoin, LazyVirtualSelection, SelectedText, TextSelection};
 use crate::runtime::{RuntimeCore, ViewDriver};
 
-/// Hydrating a lazy key during scrolling does not change the logical document.
-/// The version contract covers the entire mapping, including unvisited rows.
-pub(crate) fn copy_keys_hash(v: &crate::el::virtual_list::VirtualList, start: usize, end: usize) -> u64 {
-    if v.lazy_keys {
-        crate::memo::hash_of(&(v.keys_version, v.keys.len(), start, end))
-    } else {
-        v.hash_keys_range(start..=end)
-    }
-}
-
 /// Per-step work budget for [`Runtime::step_selection_copy`](crate::Runtime::step_selection_copy).
 ///
 /// Yields [`SelectionCopyStep::Pending`] before starting the next virtual row once either
@@ -365,7 +355,7 @@ impl RuntimeCore {
                     first_row_key: v.keys[r0].as_str().into(),
                     last_row_key: v.keys[r1].as_str().into(),
                     total_rows: r1 - r0 + 1,
-                    keys_hash: copy_keys_hash(v, r0, r1),
+                    keys_hash: v.hash_keys_range(r0..=r1),
                     last_validated_commit: self.commit.commits,
                     cached_r0: r0,
                     phase: SpanPhase::BeforeList,
@@ -394,7 +384,7 @@ impl RuntimeCore {
                     first_row_key: v.keys[r0].as_str().into(),
                     last_row_key: v.keys[r1].as_str().into(),
                     total_rows: seg_rows,
-                    keys_hash: copy_keys_hash(v, r0, r1),
+                    keys_hash: v.hash_keys_range(r0..=r1),
                     cached_r0: r0,
                     first_in_list: self.ord_in_list(&first_ord, ln),
                     last_in_list: self.ord_in_list(&last_ord, ln),
