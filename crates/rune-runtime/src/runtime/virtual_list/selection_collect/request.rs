@@ -76,20 +76,34 @@ impl RuntimeCore {
 
         for list_path in lists {
             let Some(v) = self.commit.virtuals.get_mut(&list_path) else { continue };
-            v.meet_selector(app.states_ref(), selector);
-            let count = v.keys.len();
-            let range = v.range.clone();
-            let mut candidate_rows: Vec<usize> = (0..count)
-                .filter(|r| !range.contains(r))
-                .filter(|&r| {
-                    let rk = &v.keys[r];
-                    selector == rk
-                        || selector.strip_prefix(rk.as_str()).is_some_and(|s| s.starts_with('/'))
-                        || selector.rsplit('/').any(|seg| seg == rk)
-                })
-                .collect();
-            if candidate_rows.is_empty() {
-                candidate_rows.extend((0..count).filter(|r| !range.contains(r)).take(MAX_VIRTUAL_COPY_ROWS));
+            // Exact keys may contain slashes. Never interpret empty path components as
+            // unvisited rows, even if a caller passes a malformed selector.
+            let malformed = selector.split('/').any(str::is_empty);
+            let rows = v.indexed_source();
+            let mut candidate_rows = Vec::new();
+            let segments = selector.split('/').filter(|s| *s != selector);
+            // Preserve matches for a slash-containing key followed by a child selector.
+            let prefixes = selector.match_indices('/').skip(1).map(|(i, _)| &selector[..i]);
+            let keys = std::iter::once(selector).chain(segments).chain(prefixes);
+            for key in keys.take(if malformed { 1 } else { MAX_VIRTUAL_COPY_ROWS }) {
+                if key.is_empty() { continue; }
+                let row = v.index_of(key).or_else(|| {
+                    let source = rows.as_ref()?;
+                    let i = source.lookup(app.states_ref(), key)?;
+                    v.meet_keys(source, app.states_ref(), i..i + 1);
+                    v.index_of(key)
+                });
+                if let Some(i) = row.filter(|i| !v.range.contains(i)) {
+                    candidate_rows.push(i);
+                }
+            }
+            if candidate_rows.is_empty() && !malformed {
+                let count = v.keys.len();
+                let offscreen = (0..v.range.start.min(count)).chain(v.range.end..count);
+                candidate_rows.extend(offscreen.take(MAX_VIRTUAL_COPY_ROWS));
+            } else {
+                candidate_rows.sort_unstable();
+                candidate_rows.dedup();
             }
             for r in candidate_rows {
                 let (mut texts, mut providers) = (Vec::new(), Vec::new());

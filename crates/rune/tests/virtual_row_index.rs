@@ -205,6 +205,7 @@ fn rows_keyed_on_demand_rename_a_duplicate_key_they_meet() {
 
 #[test]
 fn an_unseen_row_supports_selection_and_keyed_offsets() {
+    thread_local! { static BUILDS: Cell<usize> = const { Cell::new(0) }; }
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let list = col()
             .key("rows")
@@ -214,7 +215,10 @@ fn an_unseen_row_supports_selection_and_keyed_offsets() {
                 20_000,
                 20.,
                 |_: &(), i| format!("r{i}").into(),
-                |_: &(), i| rune::text(format!("item {i}")).selectable(true).h(20.),
+                |_: &(), i| {
+                    BUILDS.set(BUILDS.get() + 1);
+                    rune::text(format!("item {i}")).selectable(true).h(20.)
+                },
             )
             .virtual_rows_version(1)
             .virtual_row_index(|_: &(), key| key.strip_prefix('r')?.parse().ok());
@@ -232,6 +236,18 @@ fn an_unseen_row_supports_selection_and_keyed_offsets() {
     let mut rt = Runtime::new((), view, (300., 400.), Env::new(true, 1.));
     rt.frame(0.);
     until_idle(&mut rt);
+    for selector in ["/r19999", "rows//r19999", "r19999/", ""] {
+        BUILDS.set(0);
+        rt.update(|_, tx| tx.select_all_text(selector));
+        until_idle(&mut rt);
+        assert_eq!(rt.selected_text(), None);
+        assert!(BUILDS.get() < 200, "unbounded search for {selector:?}");
+    }
+    BUILDS.set(0);
+    rt.update(|_, tx| tx.select_all_text("rows/r19999"));
+    until_idle(&mut rt);
+    assert_eq!(rt.selected_text().as_deref(), Some("item 19999"));
+    assert!(BUILDS.get() < 200);
     rt.update(|_, tx| tx.select_all_text("r19000"));
     until_idle(&mut rt);
     assert_eq!(rt.selected_text().as_deref(), Some("item 19000"));

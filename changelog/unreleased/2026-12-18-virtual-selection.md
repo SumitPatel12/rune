@@ -1,0 +1,1 @@
+- **Offscreen text selection uses the virtual row index.** Exact and scoped selectors can jump directly to distant rows. Empty path components no longer cause unbuilt rows to match.
