@@ -206,7 +206,7 @@ impl Measurement<'_> {
         let lazy = version.is_some() && source.is_some_and(|rows| rows.has_index())
             && v.grid_cols == 0 && target_grid_cols == 0 && !el.cold.virtual_rows_append_only
             && el.cold.virtual_sticky_headers.is_none()
-            && el.cold.virtual_row_heights.is_none() && el.cold.virtual_row_estimates.is_none();
+            && el.cold.virtual_row_heights.is_none();
         let eager_source = source.filter(|_| !lazy && !was_lazy);
         let prev_version = v.keys_version;
         let prefix_version = el.cold.virtual_rows_prefix_version.filter(|_| source.is_some());

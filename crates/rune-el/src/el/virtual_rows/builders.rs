@@ -229,7 +229,8 @@ impl El {
     /// For plain versioned lists Rune then computes keys only as rows are visited.
     /// Return the current position of each unique nonempty key, or None for unknown keys.
     /// Bump [`Self::virtual_rows_version`] when the mapping changes. Grids, sticky
-    /// headers, append-only lists and custom height sources retain eager key collection.
+    /// headers, append-only lists and known heights ([`Self::virtual_row_heights`]) retain
+    /// eager key collection; [`Self::virtual_row_estimates`] does not.
     pub fn virtual_row_index<S: 'static>(mut self, index: impl Fn(&S, &str) -> Option<usize> + 'static) -> Self {
         let rows = self.cold_mut().virtual_rows.as_mut().and_then(Rc::get_mut)
             .expect("call virtual_row_index directly on a fresh virtual_rows list");

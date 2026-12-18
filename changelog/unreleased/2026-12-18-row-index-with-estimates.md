@@ -1,0 +1,1 @@
+- **Virtual lists:** a versioned list with `El::virtual_row_index` now keeps computing keys only for visited rows when it also sets `El::virtual_row_estimates`, so unseen rows can be placed by their estimates without a key per row. Lists with `El::virtual_row_heights` still collect every key.

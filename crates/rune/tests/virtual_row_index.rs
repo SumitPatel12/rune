@@ -398,3 +398,208 @@ mod indexed_selection {
         panic!("copy never finished");
     }
 }
+#[test]
+fn row_estimates_place_unseen_rows_without_keying_them() {
+    thread_local! {
+        static KEYS: Cell<usize> = const { Cell::new(0) };
+        static ESTIMATES: Cell<usize> = const { Cell::new(0) };
+    }
+    // (version, first id, count, keyed on demand, estimates)
+    type S = (u32, usize, usize, bool, bool);
+    // Every hundredth row is tall and estimated exactly; every 37th is estimated 10 short.
+    fn height(id: usize) -> f32 {
+        if id % 100 == 7 {
+            50.0
+        } else if id % 37 == 3 {
+            40.0
+        } else {
+            20.0
+        }
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                s.2,
+                20.0,
+                |s: &S, i| {
+                    if s.3 {
+                        KEYS.set(KEYS.get() + 1)
+                    }
+                    format!("r{}", s.1 + i).into()
+                },
+                |s: &S, i| el().w_full().h(height(s.1 + i)),
+            )
+            .virtual_rows_version(s.0);
+        let rows = if s.4 {
+            rows.virtual_row_estimates(|s: &S, i| {
+                ESTIMATES.set(ESTIMATES.get() + 1);
+                let id = s.1 + i;
+                match height(id) {
+                    h if h == 40.0 => Some(30.0),
+                    h if h == 50.0 => Some(50.0),
+                    _ => None,
+                }
+            })
+            .virtual_row_estimates_version(s.0)
+        } else {
+            rows
+        };
+        let rows = if s.3 {
+            rows.virtual_row_index(|s: &S, key| {
+                key.strip_prefix('r')?
+                    .parse::<usize>()
+                    .ok()?
+                    .checked_sub(s.1)
+                    .filter(|&i| i < s.2)
+            })
+        } else {
+            rows
+        };
+        col().w_full().h_full().child(
+            col()
+                .key("scroll")
+                .w_full()
+                .grow(1.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(rows),
+        )
+    }
+    let list = |lazy, estimates| {
+        let mut rt = Runtime::new(
+            (0, 1000, 20_000, lazy, estimates),
+            view,
+            (300.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        until_idle(&mut rt);
+        rt
+    };
+    let offset = |rt: &Runtime<S>| rt.scroll_offset_f64("scroll").unwrap().1;
+    let (mut a, mut b) = (list(false, true), list(true, true));
+    let same = |a: &Runtime<S>, b: &Runtime<S>, step: &str| {
+        let (va, vb) = (visible(a), visible(b));
+        assert!(!va.is_empty(), "{step}");
+        assert_eq!(va, vb, "{step}");
+        assert_eq!(offset(a), offset(b), "{step}");
+    };
+    same(&a, &b, "first showing");
+    assert!(KEYS.get() < 400, "the first showing asked for {} keys", KEYS.get());
+
+    KEYS.set(0);
+    for step in 0..40 {
+        for rt in [&mut a, &mut b] {
+            rt.wheel(150.0, 200.0, if step < 30 { -230.0 } else { 90.0 });
+            rt.frame(1.0 / 120.0);
+        }
+        same(&a, &b, &format!("wheel {step}"));
+    }
+    assert!(KEYS.get() < 1500, "scrolling asked for {} keys", KEYS.get());
+
+    // A far row lands where the estimates of the rows never built put it.
+    KEYS.set(0);
+    let mut plain = list(true, false);
+    for rt in [&mut a, &mut b, &mut plain] {
+        rt.update(|_, tx| {
+            tx.instant();
+            tx.scroll_key_to("r16000", 0.0)
+        });
+        rt.frame(1.0 / 120.0);
+        until_idle(rt);
+    }
+    same(&a, &b, "a far row revealed by key");
+    assert!(visible(&b).iter().any(|(k, _)| k == "r16000"));
+    assert!(KEYS.get() < 1600, "revealing a far row asked for {} keys", KEYS.get());
+    let tall = (1000..16000).filter(|id| id % 100 == 7).count() as f32;
+    let short = (1000..16000).filter(|id| id % 100 != 7 && id % 37 == 3).count() as f32;
+    let uniform = 15000.0 * 20.0;
+    assert!((offset(&plain) as f32 - uniform).abs() < 2000.0, "{}", offset(&plain));
+    let estimated = uniform + tall * 30.0 + short * 10.0;
+    assert!(
+        (offset(&b) as f32 - estimated).abs() < 2000.0,
+        "the offset {} follows the estimates {estimated}",
+        offset(&b)
+    );
+
+    // A new version re-reads the estimates and keeps the reader's rows in place.
+    KEYS.set(0);
+    let before = visible(&b);
+    for rt in [&mut a, &mut b] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.0 = 1;
+            s.1 = 500;
+            s.2 = 20_500;
+        });
+        until_idle(rt);
+    }
+    same(&a, &b, "a page prepended");
+    assert_eq!(visible(&b), before, "the reader's rows stay in place");
+    assert!(KEYS.get() < 800, "a new version asked for {} keys", KEYS.get());
+
+    for rt in [&mut a, &mut b] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.0 += 1;
+            s.2 += 1;
+        });
+        until_idle(rt);
+    }
+    same(&a, &b, "one row appended");
+    assert_eq!(visible(&b), before);
+
+    for rt in [&mut a, &mut b] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.0 = 3;
+            s.1 = 1100;
+            s.2 = 16_000;
+        });
+        until_idle(rt);
+    }
+    same(&a, &b, "rows removed");
+
+    // Unchanged frames read no estimates.
+    ESTIMATES.set(0);
+    for step in 0..10 {
+        for rt in [&mut a, &mut b] {
+            rt.wheel(150.0, 200.0, -60.0);
+            rt.frame(1.0 / 120.0);
+        }
+        same(&a, &b, &format!("wheel after {step}"));
+    }
+    assert_eq!(ESTIMATES.get(), 0, "scrolling re-read estimates");
+
+    for rt in [&mut a, &mut b] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.0 = 4;
+            s.2 = 100;
+        });
+        until_idle(rt);
+    }
+    same(&a, &b, "the rows in view removed");
+
+    // Dropping the estimates returns unseen rows to the uniform height.
+    for rt in [&mut a, &mut b] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.0 = 5;
+            s.2 = 20_000;
+            s.4 = false;
+        });
+        until_idle(rt);
+        rt.update(|_, tx| {
+            tx.instant();
+            tx.scroll_key_to("r9000", 0.0)
+        });
+        rt.frame(1.0 / 120.0);
+        until_idle(rt);
+    }
+    same(&a, &b, "estimates dropped");
+}
