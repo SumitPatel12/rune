@@ -62,6 +62,11 @@ impl Pose {
     pub fn moving(&self) -> bool { self.moving }
 }
 
+enum Inspection<'a> {
+    Full,
+    Design(Option<&'a mut ElementInfo>),
+}
+
 impl RuntimeCore {
     /// Tracks the last tick sampled, by element path and property name: what spent this
     /// frame animating. Tracks of nodes no longer in the tree report their node id.
@@ -136,7 +141,7 @@ impl RuntimeCore {
         ELEMENTS_BUILDS.with(|c| c.set(c.get() + 1));
         let count = self.tree.nodes.len();
         let mut elements = Vec::with_capacity(count + self.motion.flights().len());
-        self.visit_elements(0..count, &mut |node| elements.push(node));
+        self.visit_elements(0..count, Inspection::Full, &mut |node| elements.push(node));
         self.finish_elements(elements)
     }
 
@@ -160,11 +165,34 @@ impl RuntimeCore {
 
     fn single_element(&self, i: usize) -> Option<ElementInfo> {
         let mut info = None;
-        self.visit_elements(i..i + 1, &mut |node| info = Some(node));
+        self.visit_elements(i..i + 1, Inspection::Full, &mut |node| info = Some(node));
         info
     }
 
-    fn visit_elements(&self, range: std::ops::Range<usize>, visit: &mut dyn FnMut(ElementInfo)) {
+    pub fn motion_design_info(&self, motion: &MotionElement, mut reuse: Option<ElementInfo>) -> Option<ElementInfo> {
+        let i = *self.tree.node_index.get(&motion.id)?;
+        let mut info = None;
+        self.visit_elements(i..i + 1, Inspection::Design(reuse.as_mut()), &mut |node| info = Some(node));
+        let mut info = info?;
+        info.parent = motion.parent.map(|j| j as usize);
+        Some(info)
+    }
+
+    fn visit_elements(
+        &self,
+        range: std::ops::Range<usize>,
+        mut inspection: Inspection<'_>,
+        visit: &mut dyn FnMut(ElementInfo),
+    ) {
+        fn copy(value: &str, buffer: Option<String>) -> String {
+            // Do not pin a large text allocation after moving to a small label.
+            let Some(mut out) = buffer.filter(|s| s.capacity() <= 64 * 1024) else {
+                return value.to_owned();
+            };
+            value.clone_into(&mut out);
+            out
+        }
+
         fn intent(n: &Node) -> u32 {
             n.live.iter().filter(|b| b.enter.is_none()).fold(0, |bits, b| bits | match b.property {
                 crate::live::Property::Offset => 1,
@@ -333,6 +361,18 @@ impl RuntimeCore {
                             padding[axis] = v.pad_start();
                             padding[axis + 2] = v.pad_end();
                         }
+                        let (full, mut old) = match &mut inspection {
+                            Inspection::Full => (true, None),
+                            Inspection::Design(reuse) => (false, reuse.take()),
+                        };
+                        let text = if secure {
+                            None
+                        } else if let Some(t) = n.text() {
+                            Some(t.source_text_for(n.input.as_deref()))
+                        } else {
+                            // A text built from several (a rolling label's glyphs) reads as its label.
+                            n.label.as_deref().filter(|_| n.role() == "text")
+                        };
                         Some(ElementInfo {
                             trace_name: if secure { None } else { n.trace_name },
                             trace_namespace: if secure { None } else { n.trace_namespace },
@@ -348,17 +388,15 @@ impl RuntimeCore {
                             disabled,
                             exiting,
                             flying: self.motion.launches().flying(n.id),
-                            path: n.path.to_string(),
-                            key: n.key.as_deref().map(str::to_owned),
+                            path: copy(n.path.as_str(), old.as_deref_mut().map(|e| std::mem::take(&mut e.path))),
+                            key: n.key.as_deref().map(|v| copy(v, old.as_deref_mut().and_then(|e| e.key.take()))),
                             test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),
                             role: n.role(),
-                            label: (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten(),
-                            accessible_name: accessible_name(i),
-                            text: match &n.text() {
-                                Some(t) => (!secure).then(|| t.source_text_for(n.input.as_deref()).to_owned()),
-                                // A text built from several (a rolling label's glyphs) reads as its label.
-                                None => (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten().filter(|_| n.role() == "text"),
+                            label: if secure { None } else {
+                                n.label.as_deref().map(|v| copy(v, old.as_deref_mut().and_then(|e| e.label.take())))
                             },
+                            accessible_name: if full { accessible_name(i) } else { None },
+                            text: text.map(|v| copy(v, old.and_then(|e| e.text.take()))),
                             rect,
                             target: [n.target[0], n.target[1], n.target[2] - n.target[0], n.target[3] - n.target[1]],
                             opacity: flight.map_or_else(|| self.paint.inh_scratch.get(i).map_or(p.opacity, |h| h.opacity), |f| f.target_alpha),
@@ -395,7 +433,7 @@ impl RuntimeCore {
                             border_widths,
                             margin: layout_info.0,
                             layout: layout_info.1,
-                            memo: inspect::innermost_memo(&self.tree.nodes, i),
+                            memo: if full { inspect::innermost_memo(&self.tree.nodes, i) } else { None },
                             text_size,
                             wrap: n.text().is_some_and(|t| t.wrap),
                             truncate: n.text().is_some_and(|t| t.truncate || t.truncate_fade || t.max_lines > 0),
@@ -425,7 +463,7 @@ impl RuntimeCore {
                             drag_out: n.handlers.drag_out.is_some(),
                             help: (!secure).then(|| self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned())).flatten(),
                             description: (!secure).then(|| n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned)).flatten(),
-                            selected: n.text().filter(|t| t.selectable && !secure).and_then(|t| {
+                            selected: n.text().filter(|t| full && t.selectable && !secure).and_then(|t| {
                                 let ranges = sel_ranges.get_or_insert_with(|| self.selection_ranges());
                                 let (a, b) = selectable::range_in(ranges, i)?;
                                 t.copy_slice(a as u32, b as u32)

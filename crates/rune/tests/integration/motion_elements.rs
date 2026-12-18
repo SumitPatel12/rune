@@ -102,3 +102,24 @@ fn secure_text_hashes_to_zero() {
     assert_ne!(hash("plain"), 0);
     assert_eq!(hash("secret"), 0);
 }
+
+#[test]
+fn design_info_recycles_strings_and_redacts_a_new_secure_target() {
+    let mut rt = Runtime::new(S { words: false }, secret, (300.0, 200.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let mut out = Vec::new();
+    rt.motion_elements(&mut out);
+    let find = |k: &str| out.iter().find(|m| rt.element_path(m.id).and_then(|p| p.1) == Some(k)).unwrap();
+    let plain = rt.motion_design_info(find("plain"), None).unwrap();
+    let path = plain.path.as_ptr();
+    let text = plain.text.as_ref().unwrap().as_ptr();
+    let refreshed = rt.motion_design_info(find("plain"), Some(plain)).unwrap();
+    assert_eq!(refreshed.path.as_ptr(), path);
+    assert_eq!(refreshed.text.as_ref().unwrap().as_ptr(), text);
+    assert_eq!(refreshed.text.as_deref(), Some("hunter2"));
+    assert!(refreshed.accessible_name.is_none());
+    let private = rt.motion_design_info(find("secret"), Some(refreshed)).unwrap();
+    assert!(private.secure && private.text.is_none() && private.label.is_none());
+    assert_eq!(private.key.as_deref(), Some("secret"));
+    assert_eq!(private.parent, find("secret").parent.map(|i| i as usize));
+}

@@ -25,6 +25,13 @@ impl<S: 'static> Runtime<S> {
         self.core().motion_element_info(motion)
     }
 
+    /// Like [`Self::motion_element_info`] for a visual inspector. Supply the previous
+    /// result to recycle its string buffers, even if the target changed. Reads all
+    /// visual properties anew. Omits `accessible_name`, `memo` and `selected`.
+    pub fn motion_design_info(&self, motion: &MotionElement, reuse: Option<ElementInfo>) -> Option<ElementInfo> {
+        self.core().motion_design_info(motion, reuse)
+    }
+
     /// Snapshot of the element paths rebuilt/repainted by the last commit and the damage
     /// rectangles redrawn by the last presented window frame (in logical window points).
     ///
