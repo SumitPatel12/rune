@@ -107,7 +107,7 @@ impl RoleSpec {
 ///
 /// `el::rare::RoleTag` indexes directly into this table (with frequent roles at the front), and
 /// `index`, `spec`, and `intern_role` look up into a compile-time hash table derived from it.
-#[doc(hidden)] pub const ROLES: &[RoleSpec] = &[
+#[doc(hidden)] pub static ROLES: &[RoleSpec] = &[
     RoleSpec::new("group", AkRole::Group),
     RoleSpec::role("text", Role::Label),
     RoleSpec::new("button", AkRole::Button)

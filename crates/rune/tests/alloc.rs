@@ -33,8 +33,22 @@ unsafe impl GlobalAlloc for Counting {
 static A: Counting = Counting;
 fn allocs() -> usize { ALLOCS.with(Cell::get) }
 
+/// `rune_core::render_used::RETAINED_LAYER` is a process-wide, monotonic latch: the first paint of
+/// any runtime holding a virtual list sets it, after which every other runtime's next paint takes
+/// the retained path and lazily creates its `RuntimeRetainedHints` companion slot (two one-time
+/// allocations). Under the parallel test harness that flip can land inside another test's measured
+/// window, so set it before any test warms up.
+fn latch_process_wide_paint_paths() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut rt = Runtime::new(String::from("warm"), view, (400.0, 400.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+    });
+}
+
 #[test]
 fn disabled_trace_hooks_neither_format_nor_allocate() {
+    latch_process_wide_paint_paths();
     struct Unformatted;
     impl std::fmt::Display for Unformatted {
         fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { panic!("disabled trace formatted an event") }
@@ -61,6 +75,7 @@ fn disabled_trace_hooks_neither_format_nor_allocate() {
 
 #[test]
 fn static_faded_container_planning_allocates_nothing() {
+    latch_process_wide_paint_paths();
     use rune::{Color, Live, el};
     fn view(offset: &Live<[f32; 2]>, _: &mut Cx<Live<[f32; 2]>>) -> El {
         el().size(200.0, 200.0).opacity(0.5)
@@ -91,6 +106,7 @@ fn view(body: &String, _: &mut Cx<String>) -> El {
 
 #[test]
 fn streaming_presentation_allocates_nothing() {
+    latch_process_wide_paint_paths();
     let mut rt = Runtime::new("hello ".repeat(120), view, (400.0, 400.0), Env::new(true, 2.0));
     rt.frame(0.0);
     rt.state.truncate(360);
@@ -108,6 +124,7 @@ fn streaming_presentation_allocates_nothing() {
 
 #[test]
 fn streaming_presentation_with_many_rows_allocates_nothing() {
+    latch_process_wide_paint_paths();
     #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
     fn many_rows(body: &String, _: &mut Cx<String>) -> El {
         let settled = (0..40).map(|i| col().key(format!("r{i}")).w_full().h(20.0));
@@ -133,6 +150,7 @@ fn streaming_presentation_with_many_rows_allocates_nothing() {
 
 #[test]
 fn live_publication_and_presentation_allocate_nothing() {
+    latch_process_wide_paint_paths();
     use rune::{Color, Live, el};
     type State = (Live<f32>, Live<[f32; 2]>, Live<Color>);
     fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -166,6 +184,7 @@ fn live_publication_and_presentation_allocate_nothing() {
 
 #[test]
 fn scroll_edge_fades_allocate_nothing_per_frame() {
+    latch_process_wide_paint_paths();
     use rune::{Color, el};
     fn view(faded: &bool, _: &mut Cx<bool>) -> El {
         let rows = (0..40).map(|i| el().key(format!("row{i}")).w_full().h(20.0).fill(Color::WHITE));
@@ -197,6 +216,7 @@ fn scroll_edge_fades_allocate_nothing_per_frame() {
 
 #[test]
 fn gliding_scroll_with_cold_parents_twins_inh_cold_and_allocates_nothing_steady() {
+    latch_process_wide_paint_paths();
     use rune::{Color, el};
     // Rows with fills AND children populate `InhCold::snap_parent`. Once the first scroll frame
     // grows `inh_cold`, `keep_swap` must twin the alternating buffer on the very next frame so
@@ -223,6 +243,7 @@ fn gliding_scroll_with_cold_parents_twins_inh_cold_and_allocates_nothing_steady(
 
 #[test]
 fn a_cached_ink_probe_allocates_nothing() {
+    latch_process_wide_paint_paths();
     // Initialize fonts before ink records its cache epoch, and keep other test threads'
     // text systems from invalidating that epoch while we measure cache hits.
     let _families = rune::text::with_families("Inter", "IBM Plex Mono");
@@ -238,6 +259,7 @@ fn a_cached_ink_probe_allocates_nothing() {
 
 #[test]
 fn text_lend_allocates_nothing() {
+    latch_process_wide_paint_paths();
     let mut text = rune::text::TextSystem::default();
     // Warm thread-local LENT slot initialization once before counting.
     rune::text::lend(&mut text, || {});
@@ -250,6 +272,7 @@ fn text_lend_allocates_nothing() {
 
 #[test]
 fn small_overlay_text_atlas_stays_256_kib_and_steady_frames_allocate_nothing() {
+    latch_process_wide_paint_paths();
     use rune::Color;
     #[cfg(feature = "cpu-boot")]
     use rune::render::cpu_boot::{Scene, Target, paint, record};
@@ -321,6 +344,7 @@ fn small_overlay_text_atlas_stays_256_kib_and_steady_frames_allocate_nothing() {
 
 #[test]
 fn cached_fallback_material_steady_frames_allocate_nothing() {
+    latch_process_wide_paint_paths();
     use rune::{Color, Live, SystemMaterial, el};
     fn view(offset: &Live<[f32; 2]>, _: &mut Cx<Live<[f32; 2]>>) -> El {
         el().size(320.0, 160.0).child(
@@ -349,6 +373,7 @@ fn cached_fallback_material_steady_frames_allocate_nothing() {
 
 #[test]
 fn steady_cpu_overlay_frame_allocates_nothing_and_default_gpu_frame_unchanged() {
+    latch_process_wide_paint_paths();
     use rune::Color;
     #[cfg(feature = "cpu-boot")]
     use rune::RendererKind;
@@ -405,6 +430,7 @@ fn steady_cpu_overlay_frame_allocates_nothing_and_default_gpu_frame_unchanged() 
 
 #[test]
 fn overlay_send_pointer_steady_moves_allocate_nothing() {
+    latch_process_wide_paint_paths();
     use rune::{App, AppSpec, OverlaySpec, PointerInput, el};
     fn view(_: &(), _: &mut Cx<()>) -> El { el().size(120.0, 40.0).hit() }
     let mut app = App::new(AppSpec::new("inject-alloc", (120.0, 40.0), || (), view));
@@ -423,6 +449,7 @@ fn overlay_send_pointer_steady_moves_allocate_nothing() {
 
 #[test]
 fn content_sized_fit_overlay_steady_frame_allocates_nothing() {
+    latch_process_wide_paint_paths();
     use rune::{Color, ContentSizing, OverlayOptions, OverlaySpec};
 
     fn candidate_view(items: &Vec<&'static str>, _: &mut Cx<Vec<&'static str>>) -> El {
@@ -452,6 +479,7 @@ fn content_sized_fit_overlay_steady_frame_allocates_nothing() {
 
 #[test]
 fn sixty_hud_updates_allocate_nothing_and_keep_the_same_slot() {
+    latch_process_wide_paint_paths();
     use rune::{Pixels, el};
     fn view(p: &Pixels, _: &mut Cx<Pixels>) -> El { el().size(112.0, 64.0).pixels(p) }
     let pixels = Pixels::new();
@@ -475,6 +503,7 @@ fn sixty_hud_updates_allocate_nothing_and_keep_the_same_slot() {
 
 #[test]
 fn sixty_replace_and_with_rgba_updates_allocate_nothing() {
+    latch_process_wide_paint_paths();
     use rune::{Pixels, el};
     fn view(p: &Pixels, _: &mut Cx<Pixels>) -> El { el().size(112.0, 64.0).pixels(p) }
     let pixels = Pixels::new();
@@ -508,6 +537,7 @@ fn sixty_replace_and_with_rgba_updates_allocate_nothing() {
 
 #[test]
 fn image_cache_rgba_into_wakes_runtime_and_downscales_with_mips() {
+    latch_process_wide_paint_paths();
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use rune::{ImageCache, Pixels, el};
@@ -541,6 +571,7 @@ fn image_cache_rgba_into_wakes_runtime_and_downscales_with_mips() {
 
 #[test]
 fn selector_warm_hits_allocate_nothing() {
+    latch_process_wide_paint_paths();
     let input = rune::Tracked::new(7u64);
     let mut unrelated = rune::Tracked::new(0u64);
     // Prime the TLS version-table page for `unrelated` so its first write is not counted below.
@@ -589,6 +620,7 @@ fn selector_warm_hits_allocate_nothing() {
 
 #[test]
 fn memo_with_selector_deps_cache_hits_allocate_nothing() {
+    latch_process_wide_paint_paths();
     struct State {
         src: std::rc::Rc<rune::Tracked<std::cell::Cell<u32>>>,
         unrelated: rune::Tracked<u32>,
@@ -770,6 +802,7 @@ fn memo_with_selector_deps_cache_hits_allocate_nothing() {
 }
 #[test]
 fn memo_selector_cutoff_guard_reentry_panic_and_adhoc_parity() {
+    latch_process_wide_paint_paths();
     use std::cell::RefCell;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::rc::Rc;
@@ -903,6 +936,7 @@ fn memo_selector_cutoff_guard_reentry_panic_and_adhoc_parity() {
 }
 #[test]
 fn marquee_steady_frames_allocate_nothing() {
+    latch_process_wide_paint_paths();
     use rune::{Color, Easing, LoopSpec, el, row};
     fn marquee_view(_: &(), _: &mut Cx<()>) -> El {
         let spec = LoopSpec::slide(8.0, [0.0, 0.0], [-0.5, 0.0]).easing(Easing::LINEAR).fps(30.0);
@@ -935,6 +969,7 @@ fn marquee_steady_frames_allocate_nothing() {
 
 #[test]
 fn plain_text_input_copies_backing_text_once_not_twice() {
+    latch_process_wide_paint_paths();
     use rune::{TextEdit, TextStyle, text_input};
     let style = TextStyle::new(14.0, 400.0);
     let empty = TextEdit::new("");
