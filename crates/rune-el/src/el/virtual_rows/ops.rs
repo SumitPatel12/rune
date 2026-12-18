@@ -41,6 +41,8 @@ use crate::el::virtual_list::RowKey;
         expected: &str,
     ) -> Option<String>;
 
+    fn key_at(&self, state: crate::states::StatesRef<'_>, index: usize) -> RowKey;
+
     fn collect_range(
         &self,
         state: crate::states::StatesRef<'_>,
@@ -275,6 +277,17 @@ pub(super) fn with_key_mismatch<T: Copy>(
 }
 
 #[inline]
+pub(super) fn with_key_at<T: Copy>(
+    st: T,
+    key: &impl Fn(T, usize, &mut dyn FnMut(&str)),
+    index: usize,
+) -> RowKey {
+    let mut found = RowKey::default();
+    key(st, index, &mut |k| found = RowKey::new(k));
+    found
+}
+
+#[inline]
 pub(super) fn with_key_collect_range<T: Copy>(
     st: T,
     key: &impl Fn(T, usize, &mut dyn FnMut(&str)),
@@ -282,9 +295,7 @@ pub(super) fn with_key_collect_range<T: Copy>(
     out: &mut Vec<RowKey>,
 ) {
     for i in range {
-        let mut found: Option<RowKey> = None;
-        key(st, i, &mut |k| found = Some(RowKey::new(k)));
-        out.push(found.unwrap_or_default());
+        out.push(with_key_at(st, key, i));
     }
 }
 
@@ -330,6 +341,10 @@ where
     ) -> Option<String> {
         let got = (self.key)(state::<S>(s), index);
         (got.as_bytes() != expected.as_bytes()).then(|| got.into_owned())
+    }
+
+    fn key_at(&self, s: crate::states::StatesRef<'_>, index: usize) -> RowKey {
+        RowKey::from((self.key)(state::<S>(s), index))
     }
 
     fn collect_range(
@@ -391,6 +406,10 @@ where
         expected: &str,
     ) -> Option<String> {
         with_key_mismatch(state::<S>(s), &self.key, index, expected)
+    }
+
+    fn key_at(&self, s: crate::states::StatesRef<'_>, index: usize) -> RowKey {
+        with_key_at(state::<S>(s), &self.key, index)
     }
 
     fn collect_range(

@@ -374,6 +374,10 @@ impl RowSource {
         self.collect_keys_range(state, 0..self.count)
     }
 
+    #[doc(hidden)] pub fn key_at(&self, state: crate::states::StatesRef<'_>, index: usize) -> RowKey {
+        self.ops.key_at(state, index)
+    }
+
     #[doc(hidden)] pub fn collect_keys_range(
         &self,
         state: crate::states::StatesRef<'_>,

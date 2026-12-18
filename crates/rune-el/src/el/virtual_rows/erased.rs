@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use super::{ErasedRowSource, RowHeights, RowLabels, RowSource};
 use crate::El;
+use crate::el::virtual_list::RowKey;
 use crate::states::StateRef;
 
 impl El {
@@ -246,6 +247,10 @@ where
         (got.as_bytes() != expected.as_bytes()).then(|| got.into_owned())
     }
 
+    fn key_at(&self, s: crate::states::StatesRef<'_>, index: usize) -> RowKey {
+        RowKey::from((self.key)(StateRef::new(s), index))
+    }
+
     fn collect_range(
         &self,
         s: crate::states::StatesRef<'_>,
@@ -304,6 +309,10 @@ where
         expected: &str,
     ) -> Option<String> {
         super::with_key_mismatch(StateRef::new(s), &self.key, index, expected)
+    }
+
+    fn key_at(&self, s: crate::states::StatesRef<'_>, index: usize) -> RowKey {
+        super::ops::with_key_at(StateRef::new(s), &self.key, index)
     }
 
     fn collect_range(

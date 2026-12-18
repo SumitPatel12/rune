@@ -400,3 +400,64 @@ fn pinned_needs_mounted_window_triggers_on_empty_passed_or_underfilled_ranges() 
     v.set_keys(Vec::new(), 1, None);
     assert!(!v.needs_mounted_window(0.0, true));
 }
+
+#[test]
+fn recycling_sparse_slots_preserves_anchor_and_distant_measurement() {
+    let list = col()
+        .virtual_rows(
+            10_000, 20.,
+            |start: &usize, i| format!("r{}", start + i).into(),
+            |_: &usize, _| el(),
+        )
+        .virtual_rows_version(1)
+        .virtual_row_index(|start: &usize, key| {
+            key.strip_prefix('r')?.parse::<usize>().ok()?.checked_sub(*start)
+        });
+    let rows = list.cold.virtual_rows.as_ref().unwrap();
+    let mut v = VirtualList { viewport: 200., ..Default::default() };
+    v.set_estimate(20.);
+    let old = crate::states::StatesRef::one(&10usize);
+    v.rekey_indexed(rows, old, 1, None, false, |_| unreachable!());
+    v.lazy_keys = true;
+    v.meet_keys(rows, old, 0..20);
+    v.meet_keys(rows, old, 9000..9001);
+    v.set_height("r9010", 71.);
+    let buffer = v.keys.as_slices().0.as_ptr();
+
+    let now = crate::states::StatesRef::one(&12usize);
+    let mut dropped = vec![];
+    let anchor = v.rekey_indexed(rows, now, 2, Some(40.), false, |key| dropped.push(key.to_owned()));
+    assert_eq!(v.keys.as_slices().0.as_ptr(), buffer);
+    assert_eq!(anchor, Some(("r12".into(), 40.)));
+    dropped.sort();
+    assert_eq!(dropped, ["r10", "r11"]);
+    assert_eq!(v.index_of("r9010"), Some(8998));
+    assert_eq!(v.item_extent(8998), 71.);
+    assert_eq!(v.item_extent(9000), 20.);
+    assert_eq!(v.born[8998], 1);
+    assert_eq!(v.born[9000], 2);
+    assert!(v.keys[9000].is_empty());
+
+    v.no_anchor = true;
+    assert!(v.rekey_indexed(rows, now, 3, Some(40.), false, |_| unreachable!()).is_none());
+}
+
+#[test]
+fn sparse_duplicate_repair_handles_reverse_discovery_and_preexisting_suffixes() {
+    let list = col().virtual_rows(
+        1024, 20.,
+        |_: &(), i| if i < 64 { format!("dup#dup{}", 1u64 << i).into() } else { "dup".into() },
+        |_: &(), _| el(),
+    );
+    let rows = list.cold.virtual_rows.as_ref().unwrap();
+    let state = crate::states::StatesRef::one(&());
+    let mut v = VirtualList::default();
+    v.rekey_indexed(rows, state, 1, None, false, |_| unreachable!());
+    v.meet_keys(rows, state, 0..64);
+    for i in (64..1024).rev() {
+        v.meet_keys(rows, state, i..i+1);
+    }
+    for (i, key) in v.keys.iter().enumerate() {
+        assert_eq!(v.index_of(key), Some(i));
+    }
+}

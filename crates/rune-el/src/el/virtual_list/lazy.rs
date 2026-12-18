@@ -28,7 +28,8 @@ impl VirtualList {
             return;
         };
         for key in std::iter::once(selector).chain(selector.split('/').filter(|k| *k != selector)) {
-            if self.index_of(key).is_none()
+            if !key.is_empty()
+                && self.index_of(key).is_none()
                 && let Some(i) = rows.lookup(state, key)
             {
                 self.meet_keys(&rows, state, i..i + 1);
@@ -63,24 +64,56 @@ impl VirtualList {
             while i < end && self.keys[i].is_empty() {
                 i += 1;
             }
-            rows.collect_keys_range_into(state, start..i, &mut batch);
-            for (slot, mut key) in (start..i).zip(batch.drain(..)) {
-                assert!(!key.is_empty(), "virtual_row_index requires nonempty keys");
-                if self.index_of(&key).is_some() {
-                    let original = key;
-                    let mut suffix = 1;
-                    loop {
-                        key = RowKey::from(format!("{original}#dup{suffix}"));
-                        if self.index_of(&key).is_none() {
-                            break;
-                        }
-                        suffix += 1;
-                    }
+            if i == start + 1 {
+                self.install_key(start, rows.key_at(state, start));
+            } else {
+                rows.collect_keys_range_into(state, start..i, &mut batch);
+                for (slot, key) in (start..i).zip(batch.drain(..)) {
+                    self.install_key(slot, key);
                 }
-                self.keys[slot] = key;
-                self.places.insert(&self.keys, &self.keys[slot], slot);
             }
         }
+    }
+
+    fn install_key(&mut self, slot: usize, mut key: RowKey) {
+        assert!(!key.is_empty(), "virtual_row_index requires nonempty keys");
+        if self.index_of(&key).is_some() {
+            key = self.duplicate_key(&key);
+        }
+        self.keys[slot] = key;
+        self.places.insert(&self.keys, &self.keys[slot], slot);
+    }
+
+    // Invalid duplicate sources can be encountered one row at a time. Bracket a
+    // free suffix in logarithmic probes without retaining counters on valid lists.
+    #[cold]
+    fn duplicate_key(&self, original: &str) -> RowKey {
+        use std::fmt::Write;
+        let mut candidate = format!("{original}#dup");
+        let prefix = candidate.len();
+        let mut occupied = |suffix: u64| {
+            candidate.truncate(prefix);
+            write!(candidate, "{suffix}").unwrap();
+            self.index_of(&candidate).is_some()
+        };
+        let (mut low, mut high) = (0, 1);
+        while occupied(high) {
+            low = high;
+            // A source may itself use every power-of-two suffix. At most
+            // u32::MAX keys can exist, so advancing by one here cannot overflow.
+            high += if high <= u64::from(u32::MAX) { high } else { 1 };
+        }
+        while high - low > 1 {
+            let mid = (low + high) / 2;
+            if occupied(mid) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        candidate.truncate(prefix);
+        write!(candidate, "{high}").unwrap();
+        RowKey::from(candidate)
     }
 
     #[doc(hidden)]

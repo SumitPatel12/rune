@@ -154,8 +154,8 @@ impl RuntimeCore {
             Some(Source::Rebuild(rows)) => {
                 let uncached;
                 let key = if v.lazy_keys && key.is_empty() {
-                    uncached = rows.collect_keys_range(state, r..r+1);
-                    &uncached[0]
+                    uncached = rows.key_at(state, r);
+                    &uncached
                 } else { key };
                 let mut row = rows.build_row_unrecorded(state, r).key(key.as_str());
                 if !crate::input::key_diagnostics::clean(&row) {
