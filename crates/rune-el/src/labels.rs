@@ -9,7 +9,7 @@
 //! macOS menu bar takes the new names at the next [`AppHandle::set_menu`].
 //!
 //! [`AppHandle::set_menu`]: crate::AppHandle::set_menu
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Something Rune names on screen.
@@ -210,9 +210,41 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 static LOCALE: RwLock<Option<String>> = RwLock::new(None);
 static RTL: AtomicBool = AtomicBool::new(false);
 
+/// Live [`test_lock`] scopes in the process, so the lookups pay one relaxed load when none is.
+static LOCAL_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// Marks a thread-scoped [`epoch`], which the process-wide counter never reaches.
+const LOCAL_EPOCH_BIT: u64 = 1 << 63;
+
+struct LocalLabels {
+    namer: Option<Namer>,
+    epoch: u64,
+}
+
+thread_local! {
+    /// A test's own namer and epoch ([`test_lock`]): parallel tests neither see each other's
+    /// labels nor move the process-wide epoch under a mirror another test is measuring.
+    static LOCAL: std::cell::RefCell<Option<LocalLabels>> = const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn with_local<R>(f: impl FnOnce(&mut LocalLabels) -> R) -> Option<R> {
+    if LOCAL_ACTIVE.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    LOCAL.try_with(|l| l.borrow_mut().as_mut().map(f)).ok().flatten()
+}
+
 /// Names Rune's own labels with `names`, for every window. `None` keeps a label's English.
 pub fn set_labels(names: impl Fn(Label<'_>) -> Option<String> + Send + Sync + 'static) {
     let next: Namer = Arc::new(names);
+    let local = with_local(|l| {
+        l.epoch += 1;
+        l.namer.replace(next.clone())
+    });
+    if let Some(old) = local {
+        drop(old);
+        return;
+    }
     let old = {
         let Ok(mut namer) = NAMER.write() else {
             return;
@@ -227,6 +259,9 @@ pub fn set_labels(names: impl Fn(Label<'_>) -> Option<String> + Send + Sync + 's
 /// Monotonic counter bumped whenever [`set_labels`] replaces the label namer.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[doc(hidden)] pub fn epoch() -> u64 {
+    if let Some(local) = with_local(|l| LOCAL_EPOCH_BIT | l.epoch) {
+        return local;
+    }
     EPOCH.load(Ordering::Acquire)
 }
 
@@ -265,7 +300,10 @@ pub fn label(label: Label<'_>) -> String {
 
 /// The app's name for `label`, if it gave one.
 #[doc(hidden)] pub fn named(label: Label<'_>) -> Option<String> {
-    let namer = NAMER.read().ok().and_then(|namer| namer.clone());
+    let namer = match with_local(|l| l.namer.clone()) {
+        Some(local) => local,
+        None => NAMER.read().ok().and_then(|namer| namer.clone()),
+    };
     namer.and_then(|names| names(label))
 }
 
@@ -345,29 +383,33 @@ pub fn label(label: Label<'_>) -> String {
 }
 
 #[doc(hidden)] pub struct LabelsGuard {
+    prev: Option<LocalLabels>,
+    // Dropped after `Drop::drop` restores the scope. Still serializes the tests that change the
+    // process-wide direction and locale under this guard.
     _lock: std::sync::MutexGuard<'static, ()>,
-    prev: Option<Namer>,
 }
 
 impl Drop for LabelsGuard {
     fn drop(&mut self) {
         let prev = self.prev.take();
-        let old = {
-            let Ok(mut namer) = NAMER.write() else {
-                return;
-            };
-            let old = std::mem::replace(&mut *namer, prev);
-            EPOCH.fetch_add(1, Ordering::Release);
-            old
-        };
+        let old = LOCAL.try_with(|l| std::mem::replace(&mut *l.borrow_mut(), prev)).ok().flatten();
+        LOCAL_ACTIVE.fetch_sub(1, Ordering::Relaxed);
         drop(old);
     }
 }
 
-/// Serializes tests that call [`set_labels`] and restores the previous namer on drop.
+/// Serializes tests that call [`set_labels`] and scopes it to the calling thread until the guard
+/// drops: the test starts from the process's namer, and its own changes move a thread-local
+/// epoch, never the process-wide one that other tests' mirrors are stamped with.
 #[doc(hidden)] pub fn test_lock() -> LabelsGuard {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = NAMER.read().ok().and_then(|n| n.clone());
-    LabelsGuard { _lock: lock, prev }
+    let namer = NAMER.read().ok().and_then(|n| n.clone());
+    LOCAL_ACTIVE.fetch_add(1, Ordering::Relaxed);
+    let prev = LOCAL.with(|l| {
+        let mut l = l.borrow_mut();
+        let epoch = l.as_ref().map_or(0, |p| p.epoch + 1);
+        l.replace(LocalLabels { namer, epoch })
+    });
+    LabelsGuard { prev, _lock: lock }
 }
