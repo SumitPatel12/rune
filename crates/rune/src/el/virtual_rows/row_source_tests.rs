@@ -112,8 +112,8 @@ fn row_source_fuses_ops_into_compact_struct_and_reuses_collect_buffer() {
         keys: Vec<String>,
     }
     assert!(
-        std::mem::size_of::<RowSource>() <= 56,
-        "fused RowSource should stay <= 56 bytes, got {}",
+        std::mem::size_of::<RowSource>() <= 64,
+        "fused RowSource should stay <= 64 bytes (56 plus a thin `virtual_row_index` pointer), got {}",
         std::mem::size_of::<RowSource>()
     );
     let app = App {

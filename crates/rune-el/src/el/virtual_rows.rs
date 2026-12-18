@@ -239,7 +239,7 @@ static NEXT_ROW_SOURCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 
 /// The rows of an index-built list, built at layout time from the window's state.
 #[doc(hidden)] pub struct RowSource {
-    index: Option<Box<RowIndex>>,
+    index: Option<Box<Box<RowIndex>>>,
     pub id: std::num::NonZeroU64,
     #[doc(hidden)] pub count: usize,
     ops: Box<dyn ErasedRowSource>,

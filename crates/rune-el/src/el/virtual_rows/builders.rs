@@ -234,7 +234,7 @@ impl El {
     pub fn virtual_row_index<S: 'static>(mut self, index: impl Fn(&S, &str) -> Option<usize> + 'static) -> Self {
         let rows = self.cold_mut().virtual_rows.as_mut().and_then(Rc::get_mut)
             .expect("call virtual_row_index directly on a fresh virtual_rows list");
-        rows.index = Some(Box::new(move |s, key| index(super::state::<S>(s), key)));
+        rows.index = Some(Box::new(Box::new(move |s, key| index(super::state::<S>(s), key))));
         self
     }
 
