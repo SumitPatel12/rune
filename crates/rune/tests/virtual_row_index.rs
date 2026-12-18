@@ -219,6 +219,7 @@ fn rows_keyed_on_demand_rename_a_duplicate_key_they_meet() {
 
 #[test]
 fn an_unseen_row_supports_selection_and_keyed_offsets() {
+    thread_local! { static DISTANT: Cell<usize> = const { Cell::new(0) }; }
     thread_local! { static BUILDS: Cell<usize> = const { Cell::new(0) }; }
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let list = col()
@@ -231,6 +232,9 @@ fn an_unseen_row_supports_selection_and_keyed_offsets() {
                 |_: &(), i| format!("r{i}").into(),
                 |_: &(), i| {
                     BUILDS.set(BUILDS.get() + 1);
+                    if i == 19999 {
+                        DISTANT.set(DISTANT.get() + 1);
+                    }
                     rune::text(format!("item {i}")).selectable(true).h(20.)
                 },
             )
@@ -258,7 +262,10 @@ fn an_unseen_row_supports_selection_and_keyed_offsets() {
         assert!(BUILDS.get() < 200, "unbounded search for {selector:?}");
     }
     BUILDS.set(0);
+    DISTANT.set(0);
     rt.update(|_, tx| tx.select_all_text("rows/r19999"));
+    rt.frame(0.);
+    assert_eq!(DISTANT.get(), 1, "reuse the search result when pinning");
     until_idle(&mut rt);
     assert_eq!(rt.selected_text().as_deref(), Some("item 19999"));
     assert!(BUILDS.get() < 200);

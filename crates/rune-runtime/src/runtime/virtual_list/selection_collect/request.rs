@@ -117,7 +117,7 @@ impl RuntimeCore {
                                 floor_boundary(&content, byte_range.start),
                                 floor_boundary(&content, byte_range.end.max(byte_range.start)),
                             );
-                            self.pin_offscreen_row(app, &list_path, r);
+                            self.pin_selected_row(app, &list_path, r, texts, providers);
                             let Some(end_ref) = self.resolve_end(&target_path, None) else { return false };
                             let mut sel = Selection::new(target_path, content, (a, b), (a, b));
                             sel.anchor_end = self.virtual_end_of(end_ref, a);
@@ -141,7 +141,7 @@ impl RuntimeCore {
                                 None => first_t,
                             };
                             let (p0, p1) = (first_t.path.clone(), last_t.path.clone());
-                            self.pin_offscreen_row(app, &list_path, r);
+                            self.pin_selected_row(app, &list_path, r, texts, providers);
                             let (Some(e0), Some(e1)) = (self.resolve_end(&p0, None), self.resolve_end(&p1, None)) else { return false };
                             self.select_span_ends(e0, e1);
                             return true;

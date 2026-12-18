@@ -186,6 +186,17 @@ impl RuntimeCore {
 
     /// Pins row `r` of `list_path` and ensures its offscreen texts are kept.
     #[doc(hidden)] pub fn pin_offscreen_row(&mut self, app: &dyn ViewDriver, list_path: &str, r: usize) {
+        self.pin_selected_row(app, list_path, r, Vec::new(), Vec::new());
+    }
+
+    fn pin_selected_row(
+        &mut self,
+        app: &dyn ViewDriver,
+        list_path: &str,
+        r: usize,
+        mut texts: Vec<OffscreenText>,
+        mut providers: Vec<(String, SelectionCopy)>,
+    ) {
         if let Some(v) = self.commit.virtuals.get_mut(list_path)
             && let Some(rows) = v.indexed_source() && r < v.keys.len() {
             v.meet_keys(&rows, app.states_ref(), r..r+1);
@@ -195,11 +206,19 @@ impl RuntimeCore {
             return;
         }
         let row_key = v.keys[r].as_str().to_owned();
-        let already = v.selection.pins.has_text_row(&row_key);
-        let (mut texts, mut providers) = (Vec::new(), Vec::new());
-        if !already {
+        // An unrecorded search result can serve as the pin unless the source must
+        // record deferred reads, or installing the key repaired a duplicate.
+        let source = v.selection.pins.source().and_then(|s| s.rebuild());
+        if v.selection.pins.has_text_row(&row_key) {
+            texts.clear();
+            providers.clear();
+        } else if texts.first().is_none_or(|t| t.row_key != row_key)
+            || source.is_some_and(|rows| rows.deps.is_some())
+        {
+            texts.clear();
+            providers.clear();
             let mut build = || self.build_unmounted_row(app, list_path, r, &mut texts, &mut providers);
-            match v.selection.pins.source().and_then(|s| s.rebuild()) {
+            match source {
                 Some(rows) => rows.record_row(r, build),
                 None => build(),
             }
