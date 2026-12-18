@@ -92,13 +92,14 @@ fn element_info_excludes_virtual_spacers_from_padding() {
             let list = if horizontal { row().h_full() } else { col().w_full() };
             let list = list.key("rows").fill(RED).pl(6.0).pt(7.0).pr(8.0).pb(9.0)
                 .border_sides([0.25, 1.25, 2.0, 0.0], BLUE).border_layout()
-                .growth(GrowthSpec::default()).virtual_rows(
-                    2000, 20.0, |_: &bool, i| format!("r{i}").into(),
-                    |_: &bool, _| el().size(20.0, 20.0),
-                );
-            let scroll = col().size(300.0, 400.0).scroll(ScrollSpec { stick_bottom: false });
+                .growth(GrowthSpec::default());
+            fn key(_: &bool, i: usize) -> Cow<'_, str> { format!("r{i}").into() }
+            let item = |_: &bool, _| el().size(20.0, 20.0);
+            let list = if horizontal { list.virtual_cols(2000, 20.0, key, item) }
+                else { list.virtual_rows(2000, 20.0, key, item) };
+            let scroll = col().key("viewport").size(300.0, 400.0).scroll(ScrollSpec { stick_bottom: false });
             let scroll = if horizontal { scroll.scroll_x() } else { scroll };
-            scroll.child(list)
+            col().w_full().h_full().child(scroll.child(list))
         }, (300.0, 400.0), Env::new(true, 2.0));
         for target in [None, Some("r1000"), Some("r1999")] {
             if let Some(key) = target {
@@ -119,10 +120,16 @@ fn element_info_excludes_virtual_spacers_from_padding() {
 #[test]
 fn motion_details_use_presented_parents_and_preserve_secure_redaction() {
     let mut rt = Runtime::new((), |_, _| {
-        col().child(text("public")).child(col().secure().key("private")
+        col().child(text("public").key("gone")).child(col().secure().key("private")
             .child(text("secret").key("child").label("sensitive").help("sensitive")))
     }, (300.0, 400.0), Env::new(true, 1.0));
     rt.frame(0.0);
+    // Keep a stale tree slot before the subtree while dropping its presentation.
+    let gone = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("gone")).unwrap().id;
+    rt.scene.remove(gone);
+    rt.scene.set_time(10.0);
+    rt.scene.frame();
+    assert!(rt.scene.presented(gone).is_none());
     let mut motion = Vec::new();
     rt.motion_elements(&mut motion);
     let nodes = rt.elements();
@@ -139,7 +146,9 @@ fn motion_details_use_presented_parents_and_preserve_secure_redaction() {
             assert!(m.is(crate::MotionElement::SECURE));
             assert_eq!(m.text_hash, 0);
             assert!(node.text.is_none() && node.label.is_none() && node.help.is_none());
+            assert!(node.accessible_name.is_none() && node.description.is_none());
             assert!(node.trace_name.is_none() && node.trace_namespace.is_none());
+            assert_eq!(nodes[node.parent.unwrap()].key.as_deref(), Some("private"));
         }
     }
     assert!(found);
