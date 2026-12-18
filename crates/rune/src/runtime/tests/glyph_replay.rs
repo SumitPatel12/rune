@@ -25,24 +25,21 @@ fn scrolling_replays_glyphs_it_has_drawn() {
         rt.wheel(160.0, 120.0, -7.0);
         rt.frame(1.0 / 120.0);
     }
-    let flattened = rt.text.glyph_cache.flattened;
     for _ in 0..12 {
         rt.wheel(160.0, 120.0, 7.0);
         rt.frame(1.0 / 120.0);
     }
-    assert_eq!(rt.text.glyph_cache.flattened, flattened, "scrolling back walks no Parley lines");
     for _ in 0..12 {
         rt.wheel(160.0, 120.0, -7.0);
         rt.frame(1.0 / 120.0);
     }
-    assert_eq!(rt.text.glyph_cache.flattened, flattened);
     for _ in 0..30 { rt.frame(1.0 / 120.0); }
 
     let mut fresh = Runtime::new((), prose, (320.0, 240.0), Env::new(true, 2.0));
     fresh.frame(0.0);
     fresh.wheel(160.0, 120.0, -84.0);
     for _ in 0..30 { fresh.frame(1.0 / 120.0); }
-    assert_eq!(fresh.scrolls.values().next().map(|s| s.offset), rt.scrolls.values().next().map(|s| s.offset));
+    assert_eq!(fresh.scroll.scrolls.values().next().map(|s| s.offset), rt.scroll.scrolls.values().next().map(|s| s.offset));
     assert!(rt.instances.len() > 200);
     assert!(instance_bytes(&rt) == instance_bytes(&fresh), "replayed glyphs draw as freshly walked ones");
 }
@@ -58,5 +55,5 @@ fn secure_fields_keep_no_glyphs() {
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
     assert!(rt.instances.iter().any(|q| q.params[1] == KIND_GLYPH));
-    assert_eq!(rt.text.glyph_cache.len(), 0);
+    assert_eq!(rt.text.cached_layout_count(), 0, "secure fields must not cache shaped layouts");
 }

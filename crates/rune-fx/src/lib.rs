@@ -11,15 +11,27 @@
 //! - Speeds never multiply raw time inside a shader without going through `Phase` on the caller side
 //!   when the speed animates; otherwise the phase jumps (no phase jump on speed change).
 
+#![forbid(unsafe_code)]
+
 mod binds;
 mod catalog;
 mod cpu;
 mod fill;
+mod metal;
+#[cfg(test)]
+mod metal_tests;
 mod pack;
 mod params;
 mod pipes;
 mod renderer;
 mod sim;
+mod dxbc;
+#[cfg(test)]
+mod dxbc_tests;
+mod spv;
+#[cfg(test)]
+mod spv_tests;
+mod support;
 #[cfg(test)]
 mod tests;
 
@@ -77,6 +89,8 @@ pub use renderer::FxRenderer;
 pub use renderer::FxStats;
 pub use renderer::MaskPyramid;
 pub use rune_motion::Rect;
+pub use support::FxUnsupported;
+pub use support::fx_support;
 
 pub(crate) use pack::*;
 pub(crate) use params::corners;
@@ -114,7 +128,7 @@ pub fn rgb(hex: u32) -> Rgb {
 
 impl Rgb {
     fn v4(self) -> [f32; 4] {
-        [self.0[0], self.0[1], self.0[2], 1.0]
+        [fin(self.0[0], 0.0), fin(self.0[1], 0.0), fin(self.0[2], 0.0), 1.0]
     }
 }
 
@@ -130,15 +144,25 @@ pub struct Phase {
 
 impl Phase {
     pub fn new(speed: f32) -> Phase {
-        Phase { speed, offset: 0.0 }
+        Phase { speed: fin(speed, 0.0), offset: 0.0 }
     }
     /// Effect time to pass as the layer's time (the shaders multiply by their own nominal rates).
     pub fn at(&self, t: f32) -> f32 {
-        t * self.speed + self.offset
+        let offset = fin(self.offset, 0.0);
+        if !t.is_finite() || !self.speed.is_finite() {
+            return offset;
+        }
+        fin(t * self.speed + offset, offset)
     }
     pub fn set_speed(&mut self, t: f32, speed: f32) {
-        self.offset += t * (self.speed - speed);
-        self.speed = speed;
+        if !t.is_finite() || !speed.is_finite() {
+            return;
+        }
+        let next_offset = fin(self.offset, 0.0) + t * (fin(self.speed, 0.0) - speed);
+        if next_offset.is_finite() {
+            self.offset = next_offset;
+            self.speed = speed;
+        }
     }
 }
 
@@ -148,33 +172,70 @@ impl Phase {
 pub struct Heat {
     pub attack: f32,
     pub cool: f32,
-    /// (time switched, heat at that time, on?)
-    last: (f32, f32, bool),
+    switch: Switch,
+}
+
+/// How a [`Heat`] was last switched: at time `since`, from heat `from`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Switch {
+    /// Cooling exponentially toward 0.
+    Off { since: f32, from: f32 },
+    /// Warming over `attack` to 1, then holding there.
+    On { since: f32, from: f32 },
 }
 
 impl Heat {
     pub fn new(attack: f32, cool: f32) -> Heat {
-        Heat { attack, cool, last: (0.0, 0.0, false) }
+        Heat { attack: fin(attack, 1e-3), cool: fin(cool, 1e-3), switch: Switch::Off { since: 0.0, from: 0.0 } }
     }
     pub fn set(&mut self, t: f32, on: bool) {
-        if on != self.last.2 {
-            self.last = (t, self.at(t), on);
+        if !t.is_finite() {
+            return;
         }
+        let cur = self.at(t);
+        self.switch = match (self.switch, on) {
+            (Switch::Off { .. }, true) => Switch::On { since: t, from: cur },
+            (Switch::On { .. }, false) => Switch::Off { since: t, from: cur },
+            (unchanged, _) => unchanged,
+        };
     }
     pub fn at(&self, t: f32) -> f32 {
-        let (t0, h0, on) = self.last;
-        let dt = (t - t0).max(0.0);
-        if on {
-            let k = (dt / self.attack.max(1e-3)).min(1.0);
-            let e = 1.0 - (1.0 - k).powi(3);
-            h0 + (1.0 - h0) * e
-        } else {
-            h0 * (-dt / self.cool.max(1e-3)).exp()
+        match self.switch {
+            Switch::On { since, from } => {
+                let from = fin(from, 0.0).clamp(0.0, 1.0);
+                if !t.is_finite() || !since.is_finite() {
+                    return from;
+                }
+                let k = if t >= since { ((t - since) / self.attack()).clamp(0.0, 1.0) } else { 0.0 };
+                let inv = 1.0 - k;
+                let e = 1.0 - inv * inv * inv;
+                from + (1.0 - from) * e
+            }
+            Switch::Off { since, from } => {
+                let from = fin(from, 0.0).clamp(0.0, 1.0);
+                if !t.is_finite() || !since.is_finite() {
+                    return from;
+                }
+                from * (-(t - since).max(0.0) / self.cool()).exp()
+            }
         }
     }
-    /// Lit enough to keep ticking frames.
+    /// Still changing, so worth ticking frames for: warming up, or not yet cooled to nothing.
+    /// A light that has finished warming holds still.
     pub fn is_active(&self, t: f32) -> bool {
-        self.last.2 || self.at(t) > 1.0 / 512.0
+        if !t.is_finite() {
+            return false;
+        }
+        match self.switch {
+            Switch::On { since, .. } => since.is_finite() && t < since + self.attack(),
+            Switch::Off { .. } => self.at(t) > 1.0 / 512.0,
+        }
+    }
+    fn attack(&self) -> f32 {
+        fin(self.attack, 1e-3).max(1e-3)
+    }
+    fn cool(&self) -> f32 {
+        fin(self.cool, 1e-3).max(1e-3)
     }
 }
 
@@ -210,6 +271,9 @@ impl<T: Copy> OneShots<T> {
     }
 
     pub fn trigger(&mut self, t: f32, data: T) {
+        if !t.is_finite() {
+            return;
+        }
         self.shots.retain(|s| s.retired.is_none_or(|r| t - r < Self::FADE));
         let active = self.shots.iter().filter(|s| s.retired.is_none()).count();
         if active >= self.cap
@@ -218,7 +282,8 @@ impl<T: Copy> OneShots<T> {
             old.retired = Some(t);
         }
         // Retired instances are fading; under a storm of triggers drop the most faded first.
-        while self.shots.len() >= self.cap * 2 {
+        let max_shots = self.cap.saturating_mul(2);
+        while self.shots.len() >= max_shots {
             let i = (0..self.shots.len()).min_by(|&a, &b| self.shots[a].retired.unwrap_or(f32::MAX).total_cmp(&self.shots[b].retired.unwrap_or(f32::MAX))).unwrap();
             self.shots.remove(i);
         }
@@ -257,14 +322,16 @@ impl<T: Copy> OneShots<T> {
 
 // ---------------------------------------------------------------- Fx / layers
 
-#[derive(Clone, Copy, Debug)]
+/// Not `Copy`: motion blur's samples (`MotionSamples`, about 2 KiB) are boxed so every other
+/// effect, and every `FxLayer`, stays small.
+#[derive(Clone, Debug)]
 pub enum Fx {
     Glow(GlowParams),
     Pulse(PulseParams),
     Electric(ElectricParams),
     Fire(FireParams),
     Distort(DistortParams),
-    MotionBlur(MotionBlurParams, MotionSamples),
+    MotionBlur(MotionBlurParams, Box<MotionSamples>),
     Shimmer(ShimmerParams),
     Sparkles(SparkleParams),
     Aurora(AuroraParams),
@@ -289,7 +356,7 @@ pub struct Source {
 /// Default unclipped rectangle for [`FxSlot::clip`], matching `rune::render::NO_CLIP`.
 pub const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct FxLayer {
     pub fx: Fx,
     pub shape: Shape,
@@ -302,6 +369,9 @@ pub struct FxLayer {
     pub opacity: f32,
 }
 
+const _: () = assert!(std::mem::size_of::<Fx>() <= 168);
+const _: () = assert!(std::mem::size_of::<FxLayer>() <= 256);
+
 /// How an effect layer composites onto the target beneath it (`FxSlot::blend`).
 ///
 /// `Normal` uses premultiplied source-over (allowing additive light where `rgb > a`).
@@ -309,7 +379,7 @@ pub struct FxLayer {
 /// separable formulas in the frame's working colour space: linear light by default, or sRGB
 /// when `FxRenderer::set_srgb_blend(true)` matches `rune::Tx::set_srgb_blend`.
 ///
-/// `Screen` uses fixed-function `wgpu::BlendState` with zero backdrop reads.
+/// `Screen` uses fixed-function `rune_gpu::BlendState` with zero backdrop reads.
 /// `Multiply`, `Overlay` and `SoftLight` sample the backdrop (`FxFrame::backdrop` or `EffectSite::backdrop`
 /// via `set_layer_backdrop` / `blur_backdrop`) and fall back to `Normal` when no backdrop is
 /// available (for example, on a target without `COPY_SRC`).
@@ -396,7 +466,7 @@ impl Fx {
     pub fn fire(p: FireParams) -> Fx { Fx::Fire(p) }
     pub fn distort(p: DistortParams) -> Fx { Fx::Distort(p) }
     pub fn lens(p: LensParams) -> Fx { Fx::Distort(DistortParams::Lens(p)) }
-    pub fn motion_blur(p: MotionBlurParams, s: MotionSamples) -> Fx { Fx::MotionBlur(p, s) }
+    pub fn motion_blur(p: MotionBlurParams, s: MotionSamples) -> Fx { Fx::MotionBlur(p, Box::new(s)) }
     pub fn shimmer(p: ShimmerParams) -> Fx { Fx::Shimmer(p) }
     pub fn sparkles(p: SparkleParams) -> Fx { Fx::Sparkles(p) }
     pub fn aurora(p: AuroraParams) -> Fx { Fx::Aurora(p) }
@@ -451,7 +521,10 @@ impl Fx {
                 let (s, a) = match d {
                     DistortParams::HeatHaze { .. } => (1, 6),
                     DistortParams::Shockwave { .. } => (3, 0),
-                    DistortParams::Lens(l) => (if l.frost > 0.0 { 12 } else { 4 + 8 }, 0),
+                    // Frosted reads the blur pyramid at each of the refracted three channels; the
+                    // clear lens reads the backdrop there alone, its rim-soften loop staying in the
+                    // thin rim band.
+                    DistortParams::Lens(l) => (if l.frost > 0.0 { 12 } else { 4 }, 0),
                     DistortParams::Crt { .. } => (7, 0),
                     DistortParams::ChromaSplit { .. } => (3, 0),
                 };

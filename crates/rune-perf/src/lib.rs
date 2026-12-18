@@ -1,13 +1,22 @@
 //! Bounded local diagnostics. Apps explicitly choose a directory and install their hooks.
 //! No network, global allocator installation, redraws, or per-frame formatting.
 
+// Unit benchmark `recorder::tests::instrumentation_overhead` calls `GlobalAlloc::alloc`/`dealloc` directly.
+#![cfg_attr(not(test), forbid(unsafe_code))]
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
+#[cfg(not(target_arch = "wasm32"))]
 mod incident;
+pub mod live;
 mod recorder;
+#[cfg(not(target_arch = "wasm32"))]
 mod stats;
+#[cfg(not(target_arch = "wasm32"))]
 mod store;
 
 pub use recorder::Recorder;
 
+use rune_json::Value;
 use std::{cell::Cell, path::PathBuf, sync::mpsc::SyncSender};
 
 pub(crate) const QUEUE: usize = 256;
@@ -16,6 +25,25 @@ pub(crate) const WINDOW_MS: u64 = 60_000;
 pub(crate) const SLOW_MS: f64 = 1000.0 / 60.0;
 pub(crate) const LARGE_BYTES: u64 = 8 << 20;
 
+// rune-perf is native-only and has no rune-core dependency.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn now() -> std::time::Instant { std::time::Instant::now() }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+/// How long the recorder waits with nothing to write before [`Config::on_idle`] runs.
+pub const IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Minimum gap between two [`Config::on_idle`] runs on the recorder thread.
+pub const IDLE_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(180);
+
 /// One process/launch per directory. Use separate directories for dev and captures.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -23,16 +51,25 @@ pub struct Config {
     app: String,
     build: String,
     incidents: Option<SyncSender<PathBuf>>,
+    idle: Option<fn()>,
 }
 
 impl Config {
     pub fn new(directory: impl Into<PathBuf>, app: impl Into<String>) -> Self {
-        Self { directory: directory.into(), app: app.into(), build: String::new(), incidents: None }
+        Self { directory: directory.into(), app: app.into(), build: String::new(), incidents: None, idle: None }
     }
 
     /// Build identity written into snapshots and incidents, such as a version or commit.
     pub fn build(mut self, build: impl Into<String>) -> Self {
         self.build = build.into();
+        self
+    }
+
+    /// Runs once per idle spell (at least [`IDLE_MIN_GAP`] after the previous tidy) on the
+    /// recorder's thread after [`IDLE`] with no new samples or pending writes, then the thread
+    /// waits with no timer.
+    pub fn on_idle(mut self, idle: fn()) -> Self {
+        self.idle = Some(idle);
         self
     }
 
@@ -147,14 +184,68 @@ impl Sample {
         self.frame.work_ms().is_some_and(|ms| ms >= SLOW_MS)
             || self.frame.allocated_bytes.is_some_and(|n| n >= LARGE_BYTES)
     }
-    fn json(self) -> serde_json::Value {
+    fn json(self) -> Value {
         let f = self.frame;
-        serde_json::json!({"at_ms": self.at_ms, "window": f.window, "source": f.source,
-            "seq": f.seq, "outcome": f.outcome.name(), "update_ms": f.update_ms,
-            "render_ms": f.render_ms, "work_ms": f.work_ms(),
-            "input_to_frame_ms": f.input_to_frame_ms, "gpu_ms": f.gpu_ms,
-            "ui_allocated_bytes": f.allocated_bytes})
+        obj([
+            kv("at_ms", self.at_ms),
+            kv("window", f.window),
+            kv("source", f.source),
+            kv("seq", f.seq),
+            kv("outcome", f.outcome.name()),
+            kv("update_ms", f.update_ms),
+            kv("render_ms", f.render_ms),
+            kv("work_ms", f.work_ms()),
+            kv("input_to_frame_ms", f.input_to_frame_ms),
+            kv("gpu_ms", f.gpu_ms),
+            kv("ui_allocated_bytes", f.allocated_bytes),
+        ])
     }
+}
+
+pub(crate) trait IntoJson {
+    fn into_json(self) -> Value;
+}
+
+impl IntoJson for Value {
+    fn into_json(self) -> Value { self }
+}
+impl IntoJson for bool {
+    fn into_json(self) -> Value { Value::Bool(self) }
+}
+impl IntoJson for u32 {
+    fn into_json(self) -> Value { Value::from(self) }
+}
+impl IntoJson for u64 {
+    fn into_json(self) -> Value { Value::from(self) }
+}
+impl IntoJson for usize {
+    fn into_json(self) -> Value { Value::from(self as u64) }
+}
+impl IntoJson for f64 {
+    fn into_json(self) -> Value {
+        if self.is_finite() { Value::Float(self) } else { Value::Null }
+    }
+}
+impl IntoJson for &str {
+    fn into_json(self) -> Value { Value::from(self) }
+}
+impl IntoJson for Vec<Value> {
+    fn into_json(self) -> Value { Value::Array(self) }
+}
+impl<T: IntoJson> IntoJson for Option<T> {
+    fn into_json(self) -> Value { self.map_or(Value::Null, IntoJson::into_json) }
+}
+impl<T: IntoJson, const N: usize> IntoJson for [T; N] {
+    fn into_json(self) -> Value { Value::Array(self.into_iter().map(IntoJson::into_json).collect()) }
+}
+
+pub(crate) fn kv(key: &'static str, value: impl IntoJson) -> (&'static str, Value) {
+    (key, value.into_json())
+}
+
+pub(crate) fn obj<const N: usize>(mut entries: [(&'static str, Value); N]) -> Value {
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    Value::Object(entries.into_iter().map(|(k, v)| (String::from(k), v)).collect())
 }
 
 #[cfg(test)]

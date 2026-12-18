@@ -5,13 +5,20 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
-rune = { path = "../../crates/rune" }
-rune-kit = { path = "../../crates/rune-kit", features = ["markdown", "mermaid"] }
-rune-theme-opencode = { path = "../../themes/opencode" }
+rune = { workspace = true, default-features = true, features = ["keys-overlay"] }
+rune-kit = { workspace = true, default-features = true, features = ["markdown", "mermaid"] }
+rune-knobs = { workspace = true, features = ["panel"] }
+rune-theme-opencode = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { workspace = true }
 
 [dev-dependencies]
-wgpu = { version = "30", default-features = false }
+rune-gpu = { workspace = true }
 
 [lints]
 workspace = true

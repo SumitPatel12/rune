@@ -4,9 +4,10 @@
 //! Run headless to capture the demo still:
 //! `cargo run -p rune-kit --example rich_editor -- --snap demo/kit/rich-editor.png`
 
+use rune::color::hex;
 use rune::tok::type_;
 use rune::{AppSpec, Block, Cx, El, Icon, Mark, PillStyle, Span, TextEdit, col, el, row, text};
-use rune_kit::syntax::{SyntaxTheme, highlight};
+use rune_kit::syntax::{Highlighter, SyntaxTheme};
 use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, TextArea};
 
 struct State {
@@ -19,6 +20,7 @@ impl Default for State {
     fn default() -> Self {
         let html = concat!(
             "<p>Ship the <b>attributed</b> composer with <i>inline marks</i>, ",
+            "<span style=\"color:#e05252\">text colour</span>, ",
             "<u>underline</u>, <del>legacy markdown</del>, <code>Span</code> ",
             "decorations, and <a href=\"https://opencode.ai\">opencode.ai</a>. Ask ",
             "<span data-pill=\"agent:review\">@review</span> to check ",
@@ -35,7 +37,7 @@ impl Default for State {
             "\tspans.len()\n",
             "}</code></pre>",
         );
-        let mut edit = TextEdit::from_html(html);
+        let mut edit = TextEdit::from_html_with_color(html);
         edit.focused = true;
         // Place the caret at the end of "attributed" so the Bold button shows active.
         edit.set_caret(19);
@@ -77,7 +79,7 @@ fn mention(edit: &mut TextEdit) {
     });
 }
 
-/// Syntax-highlight every `Block::Code` paragraph run using `rune_kit::syntax::highlight`.
+/// Syntax-highlight every `Block::Code` paragraph run using `Highlighter::builtin()`.
 fn code_block_spans(edit: &TextEdit, theme: &SyntaxTheme) -> Vec<Span> {
     let mut out = Vec::new();
     let paras = edit.paragraphs();
@@ -91,13 +93,32 @@ fn code_block_spans(edit: &TextEdit, theme: &SyntaxTheme) -> Vec<Span> {
                 end = paras[i].range.end;
             }
             if let Some(code) = edit.text.get(start..end) {
-                let ranges = highlight(Some("rust"), code);
+                let ranges = Highlighter::builtin().highlight(Some("rust"), code);
                 out.extend(theme.spans(&ranges, start));
             }
         }
         i += 1;
     }
     out
+}
+
+fn color_btn(k: &Kit, key: &str, label: &'static str, code: &'static str, active: Option<&str>) -> El {
+    let on = active == Some(code);
+    let fill = hex(code).unwrap_or(k.c.text_base);
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .center()
+        .size(22.0, 22.0)
+        .radius(k.radius.sm)
+        .fill(if on { k.c.layer_03 } else { k.c.layer_02 })
+        .border(if on { 1.5 } else { 1.0 }, if on { k.c.text_base } else { k.c.border_base })
+        .child(el().size(11.0, 11.0).radius(2.0).fill(fill))
+        .on_press(move |s: &mut State| {
+            let next = if s.edit.active_color() == Some(code) { None } else { Some(code) };
+            s.edit.set_color(next);
+        })
 }
 
 fn bar_btn(
@@ -144,6 +165,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             let next = if s.edit.active_link().is_some() { None } else { Some("https://opencode.ai") };
             s.edit.set_link(next);
         }))
+        .child(color_btn(&k, "color-red", "Red text colour", "#e05252", s.edit.active_color()))
+        .child(color_btn(&k, "color-green", "Green text colour", "#3fb950", s.edit.active_color()))
+        .child(color_btn(&k, "color-blue", "Blue text colour", "#3b82f6", s.edit.active_color()))
         .child(bar_btn(&k, "mention", "@", false, |s| mention(&mut s.edit)))
         .child(el().w(4.0))
         .child(bar_btn(&k, "bullet", "• List", matches!(blk, Block::Bullet(_)), |s| {
@@ -172,6 +196,8 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             TextArea::new(&s.edit)
                 .width(None)
                 .rows(11)
+                // Multi-line layout keeps Return on submit by default; opt in for editor newlines.
+                .return_inserts_newline(true)
                 .decorations(spans)
                 .pill_style(pill_style(&k, s.agents.clone()))
                 .on_edit(|s: &mut State| &mut s.edit)

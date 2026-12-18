@@ -3,19 +3,23 @@
 //!
 //! Off macOS every helper is a no-op: `remember_frame` returns true (so a `poll` that waits on it
 //! stops), `saved_size` returns `None`, `is_full_screen` returns false, and `toggle_full_screen`,
-//! `launch` and `busy` do nothing. `notify` posts nothing and reports `available() == false`.
+//! `launch` and `busy` do nothing. `notify` is `rune-notify`, which also posts on Windows.
 
-pub mod notify;
 mod quiet;
+
 pub use quiet::launch;
+pub use rune_notify as notify;
 
 /// Has AppKit save the app's window frame under `name` and put the next launch's window in the
 /// same place, so a rebuild's new window lands exactly over the old one. Call it every frame
 /// (from `poll`) until it returns true: the window doesn't exist during `setup`.
+#[allow(unsafe_code)]
 pub fn remember_frame(name: &str) -> bool {
     #[cfg(target_os = "macos")]
+    // SAFETY: AppKit calls on the main thread (`poll`); `name` is NUL-terminated UTF-8 and every
+    // `objectAtIndex:` index is `< count`.
     unsafe {
-        use objc2::{class, msg_send, runtime::AnyObject};
+        use rune_objc::{AnyObject, BOOL, class, msg_send};
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         let windows: *mut AnyObject = msg_send![app, windows];
         let n: usize = msg_send![windows, count];
@@ -23,7 +27,7 @@ pub fn remember_frame(name: &str) -> bool {
         let name: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
         for i in 0..n {
             let w: *mut AnyObject = msg_send![windows, objectAtIndex: i];
-            let _: bool = msg_send![w, setFrameAutosaveName: name];
+            let _: BOOL = msg_send![w, setFrameAutosaveName: name];
         }
         n > 0
     }
@@ -36,8 +40,11 @@ pub fn remember_frame(name: &str) -> bool {
 
 /// The key window, else the main window; null with neither.
 #[cfg(target_os = "macos")]
-unsafe fn key_window() -> *mut objc2::runtime::AnyObject {
-    use objc2::{class, msg_send, runtime::AnyObject};
+#[allow(unsafe_code)]
+unsafe fn key_window() -> *mut rune_objc::AnyObject {
+    use rune_objc::{AnyObject, class, msg_send};
+    // SAFETY: called on the AppKit main thread; `sharedApplication`, `keyWindow`, and `mainWindow`
+    // are standard AppKit selectors returning an `NSWindow *` or null.
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         let w: *mut AnyObject = msg_send![app, keyWindow];
@@ -47,10 +54,13 @@ unsafe fn key_window() -> *mut objc2::runtime::AnyObject {
 
 /// Takes the app's key window into macOS full screen, or back out (the green button's
 /// ⌃⌘F). Headless, with no window, it does nothing.
+#[allow(unsafe_code)]
 pub fn toggle_full_screen() {
     #[cfg(target_os = "macos")]
+    // SAFETY: AppKit main-thread call; `toggleFullScreen:` is only sent to a non-null `NSWindow *`
+    // from `key_window()`, with a null sender.
     unsafe {
-        use objc2::{msg_send, runtime::AnyObject};
+        use rune_objc::{AnyObject, msg_send};
         let w = key_window();
         if !w.is_null() {
             let _: () = msg_send![w, toggleFullScreen: std::ptr::null::<AnyObject>()];
@@ -59,10 +69,13 @@ pub fn toggle_full_screen() {
 }
 
 /// Whether the app's key window is in macOS full screen.
+#[allow(unsafe_code)]
 pub fn is_full_screen() -> bool {
     #[cfg(target_os = "macos")]
+    // SAFETY: AppKit main-thread call; `styleMask` is only sent to a non-null `NSWindow *` from
+    // `key_window()`.
     unsafe {
-        use objc2::msg_send;
+        use rune_objc::msg_send;
         let w = key_window();
         if !w.is_null() {
             let mask: usize = msg_send![w, styleMask];
@@ -75,10 +88,13 @@ pub fn is_full_screen() -> bool {
 
 /// The size `remember_frame(name)` saved, in points, to open the window at. Applying the saved
 /// frame after the first layout resizes it, and the layout animates to the new size at launch.
+#[allow(unsafe_code)]
 pub fn saved_size(name: &str) -> Option<(f32, f32)> {
     #[cfg(target_os = "macos")]
+    // SAFETY: `key` is NUL-terminated UTF-8; `NSUserDefaults` is thread-safe, `value` is checked
+    // non-null, and `UTF8String` returns a NUL-terminated C string alive for `value`.
     unsafe {
-        use objc2::{class, msg_send, runtime::AnyObject};
+        use rune_objc::{AnyObject, class, msg_send};
         let key = std::ffi::CString::new(format!("NSWindow Frame {name}")).ok()?;
         let key: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: key.as_ptr()];
         let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
@@ -111,16 +127,18 @@ mod tests;
 /// progress, say). The marker is this process's pid in `~/Library/Caches/mac-app/busy/`, so only
 /// this process holds the swap and a crash can't hold it forever.
 pub fn busy(on: bool) {
-    if !cfg!(target_os = "macos") {
-        return;
-    }
-    let Some(home) = std::env::var_os("HOME") else { return };
-    let dir = std::path::PathBuf::from(home).join("Library/Caches/mac-app/busy");
-    let path = dir.join(std::process::id().to_string());
-    if on {
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(path, "");
-    } else {
-        let _ = std::fs::remove_file(path);
+    #[cfg(not(target_os = "macos"))]
+    let _ = on;
+    #[cfg(target_os = "macos")]
+    {
+        let Some(home) = std::env::var_os("HOME") else { return };
+        let dir = std::path::PathBuf::from(home).join("Library/Caches/mac-app/busy");
+        let path = dir.join(std::process::id().to_string());
+        if on {
+            std::fs::create_dir_all(&dir).ok();
+            std::fs::write(path, "").ok();
+        } else {
+            std::fs::remove_file(path).ok();
+        }
     }
 }

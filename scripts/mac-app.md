@@ -3,9 +3,10 @@
 `scripts/mac-app --name Demo --id com.example.demo --exe demo --bin target/release/demo`
 stages and signs a bundle beside its destination, asks the running app to quit,
 atomically exchanges the bundles, then launches the replacement. `--icon`,
-`--scheme`, `--mic`, `--wait-idle SECONDS`, `MAC_APP_SIGN`, and arguments after `--`
-work as before. Launches are normal, not occluded: an occluded first frame can
-prevent Rune from reaching readiness.
+`--scheme`, `--document-type`, `--import-type`, `--mic`, `--wait-idle SECONDS`,
+`MAC_APP_SIGN`, and arguments after `--` configure the bundle and relaunch.
+Launches are normal, not occluded: an occluded first frame can prevent Rune from
+reaching readiness.
 
 Use `--bundle path/to/Demo.app` instead of `--bin` to install an already signed
 bundle. `--only-relaunch` updates a closed app without opening it. When no explicit
@@ -21,6 +22,58 @@ Failed launch or readiness restores the previous bundle with another atomic
 exchange and reopens it. If the failed app refuses Cocoa quit, the installed
 bundle is still restored, but no overlapping copy is opened. Desktop apps are
 never force-quit.
+
+## Bundle built by `--bin`
+
+`--bin` builds a development bundle and installs it to `~/Applications/<name>.app`:
+
+- Copies the `--bin` executable to `Contents/MacOS/<exe>`, and copies `--icon`
+  (when given) to `Contents/Resources/icon.icns`.
+- Writes `Contents/Info.plist` with:
+  - `CFBundleName` and `CFBundleDisplayName`: `<name>`
+  - `CFBundleIdentifier`: `<id>`
+  - `CFBundleExecutable`: `<exe>`
+  - `CFBundleIconFile`: `icon`
+  - `CFBundlePackageType`: `APPL`
+  - `CFBundleShortVersionString`: `0.0.1` (hardcoded; no `CFBundleVersion`)
+  - `LSMinimumSystemVersion`: `13.0`
+  - `NSHighResolutionCapable`: `true`
+  - `CFBundleURLTypes` (when `--scheme` is given, with `CFBundleURLName` set to
+    `<id>` and `CFBundleURLSchemes` set to `[<scheme>]`)
+  - `CFBundleDocumentTypes` and `UTExportedTypeDeclarations` (for each repeatable
+    `--document-type <uti>:<extension>[:<role>]`: writes a `CFBundleDocumentTypes`
+    entry with `CFBundleTypeName` `<uti>`, `LSItemContentTypes` `[<uti>]`,
+    `CFBundleTypeRole` `<role>` defaulting to `Viewer`, and `LSHandlerRank`
+    `Owner`, plus a `UTExportedTypeDeclarations` entry with `UTTypeIdentifier`
+    and `UTTypeDescription` `<uti>`, `UTTypeConformsTo`
+    `["public.data", "public.content"]`, and `public.filename-extension` tags;
+    `<extension>` may be comma-separated and strips an optional leading `.`)
+  - `CFBundleDocumentTypes` for existing system types (for each repeatable
+    `--import-type <uti>[:<role>]`: writes only a `CFBundleDocumentTypes` entry
+    with `CFBundleTypeRole` `<role>` defaulting to `Viewer` and `LSHandlerRank`
+    `Alternate`)
+  - `NSMicrophoneUsageDescription` (when `--mic` is given)
+- Registers the installed bundle with `lsregister -f` when `--scheme`,
+  `--document-type`, or `--import-type` is given so LaunchServices picks up URL
+  schemes and document types for `App::on_open_url` and `App::on_open_files`.
+- Signs the bundle with `codesign --force --sign <identity>`, where `<identity>`
+  is `MAC_APP_SIGN` if set or ad hoc (`-`) otherwise. It does not pass
+  `--options runtime`, `--timestamp`, or `--entitlements`. If signing with
+  `MAC_APP_SIGN` fails, the script prints a warning to stderr and falls back to
+  ad-hoc signing (`-`).
+
+This is a development install and cannot be notarized. A distributable,
+notarizable release bundle needs real version keys (`CFBundleShortVersionString`
+and `CFBundleVersion`), any required entitlements (such as
+`com.apple.security.device.audio-input` for microphone access under Hardened
+Runtime), signing with a `Developer ID Application` identity using
+`--options runtime --timestamp` (including any nested binaries, with no ad-hoc
+fallback), submission with `xcrun notarytool`, and stapling with
+`xcrun stapler`.
+
+Once you have built and signed a release bundle, `scripts/mac-app --bundle
+path/to/Demo.app` installs it into `~/Applications/<name>.app` unchanged,
+preserving symlinks without modifying `Info.plist` or re-signing it.
 
 ## Shared install protocol
 

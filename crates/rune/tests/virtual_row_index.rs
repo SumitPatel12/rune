@@ -1,0 +1,244 @@
+use rune::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el};
+use std::cell::Cell;
+fn visible<S: 'static>(rt: &Runtime<S>) -> Vec<(String, [f32; 4])> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| e.visible[3] > 0.0)
+        .filter_map(|e| {
+            Some((
+                e.path
+                    .strip_prefix("#0/scroll/rows/")
+                    .filter(|k| !k.contains('/'))?
+                    .to_owned(),
+                e.rect,
+            ))
+        })
+        .collect()
+}
+fn until_idle<S: 'static>(rt: &mut Runtime<S>) -> usize {
+    let mut frames = 0;
+    while rt.frame(1.0 / 120.0) {
+        frames += 1;
+        assert!(frames < 60, "never rests");
+    }
+    frames
+}
+#[test]
+fn a_row_index_keys_the_rows_near_the_viewport_and_lays_out_as_every_key_does() {
+    thread_local! { static KEYS: Cell<usize> = const { Cell::new(0) }; }
+    // (version, first id, count, keyed on demand)
+    type S = (u32, usize, usize, bool);
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                s.2,
+                20.0,
+                |s: &S, i| {
+                    if s.3 {
+                        KEYS.set(KEYS.get() + 1)
+                    }
+                    format!("r{}", s.1 + i).into()
+                },
+                |s: &S, i| {
+                    el().w_full()
+                        .h(if (s.1 + i) % 100 == 7 { 50.0 } else { 20.0 })
+                },
+            )
+            .virtual_rows_version(s.0);
+        let rows = if s.3 {
+            rows.virtual_row_index(|s: &S, key| {
+                key.strip_prefix('r')?
+                    .parse::<usize>()
+                    .ok()?
+                    .checked_sub(s.1)
+                    .filter(|&i| i < s.2)
+            })
+        } else {
+            rows
+        };
+        col().w_full().h_full().child(
+            col()
+                .key("scroll")
+                .w_full()
+                .grow(1.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(rows),
+        )
+    }
+    let list = |lazy| {
+        let mut rt = Runtime::new(
+            (0, 1000, 200_000, lazy),
+            view,
+            (300.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        until_idle(&mut rt);
+        rt
+    };
+    let (mut a, mut b) = (list(false), list(true));
+    let same = |a: &Runtime<S>, b: &Runtime<S>, step: &str| {
+        let (va, vb) = (visible(a), visible(b));
+        assert!(!va.is_empty(), "{step}");
+        assert_eq!(va, vb, "{step}");
+    };
+    same(&a, &b, "first showing");
+    assert!(
+        KEYS.get() < 400,
+        "the first showing asked for {} keys",
+        KEYS.get()
+    );
+
+    KEYS.set(0);
+    for step in 0..40 {
+        for rt in [&mut a, &mut b] {
+            rt.wheel(150.0, 200.0, if step < 30 { -230.0 } else { 90.0 });
+            rt.frame(1.0 / 120.0);
+        }
+        same(&a, &b, &format!("wheel {step}"));
+    }
+    assert!(KEYS.get() < 1500, "scrolling asked for {} keys", KEYS.get());
+
+    KEYS.set(0);
+    for rt in [&mut a, &mut b] {
+        rt.update(|_, tx| {
+            tx.instant();
+            tx.scroll_into_view("r151000")
+        });
+        rt.frame(1.0 / 120.0);
+        until_idle(rt);
+    }
+    same(&a, &b, "a far row revealed by key");
+    assert!(visible(&b).iter().any(|(k, _)| k == "r151000"));
+    assert!(
+        KEYS.get() < 800,
+        "revealing a far row asked for {} keys",
+        KEYS.get()
+    );
+
+    // A page lands above: the reader's rows stay where they are, and a row measured off the
+    // estimate keeps its height at its new index.
+    KEYS.set(0);
+    let before = visible(&b);
+    for rt in [&mut a, &mut b] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.0 = 1;
+            s.1 = 500;
+            s.2 = 200_500;
+        });
+        until_idle(rt);
+    }
+    same(&a, &b, "a page prepended");
+    assert_eq!(visible(&b), before, "the reader's rows stay in place");
+    assert!(
+        KEYS.get() < 800,
+        "a new version asked for {} keys",
+        KEYS.get()
+    );
+
+    // Rows removed above and below the reader, the tall row among them.
+    KEYS.set(0);
+    for rt in [&mut a, &mut b] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.0 = 2;
+            s.1 = 1100;
+            s.2 = 160_000;
+        });
+        until_idle(rt);
+    }
+    same(&a, &b, "rows removed");
+    assert!(
+        KEYS.get() < 800,
+        "removing rows asked for {} keys",
+        KEYS.get()
+    );
+
+    // Everything the reader saw goes: both lists show the rows left from the same place.
+    for rt in [&mut a, &mut b] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.0 = 3;
+            s.2 = 100;
+        });
+        until_idle(rt);
+    }
+    same(&a, &b, "the rows in view removed");
+}
+
+#[test]
+fn rows_keyed_on_demand_rename_a_duplicate_key_they_meet() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(
+                col()
+                    .key("rows")
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(3, 40.0, |_: &(), _| "dup".into(), |_: &(), _| el().h(20.0))
+                    .virtual_rows_version(0u32)
+                    .virtual_row_index(|_: &(), key| (key == "dup").then_some(0)),
+            )
+    }
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0);
+    let keys: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.key)
+        .filter(|k| k.starts_with("dup"))
+        .collect();
+    assert_eq!(keys, ["dup", "dup#dup1", "dup#dup2"]);
+}
+
+#[test]
+fn an_unseen_row_supports_selection_and_keyed_offsets() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                20_000,
+                20.,
+                |_: &(), i| format!("r{i}").into(),
+                |_: &(), i| rune::text(format!("item {i}")).selectable(true).h(20.),
+            )
+            .virtual_rows_version(1)
+            .virtual_row_index(|_: &(), key| key.strip_prefix('r')?.parse().ok());
+        col().w_full().h_full().child(
+            col()
+                .key("scroll")
+                .w_full()
+                .grow(1.)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list),
+        )
+    }
+    let mut rt = Runtime::new((), view, (300., 400.), Env::new(true, 1.));
+    rt.frame(0.);
+    until_idle(&mut rt);
+    rt.update(|_, tx| tx.select_all_text("r19000"));
+    until_idle(&mut rt);
+    assert_eq!(rt.selected_text().as_deref(), Some("item 19000"));
+    rt.update(|_, tx| {
+        tx.instant();
+        tx.scroll_key_to("r12500", 0.);
+    });
+    until_idle(&mut rt);
+    assert!(visible(&rt).iter().any(|(key, _)| key == "r12500"));
+}

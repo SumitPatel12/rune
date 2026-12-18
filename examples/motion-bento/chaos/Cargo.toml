@@ -1,0 +1,19 @@
+[package]
+name = "motion-bento-chaos"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The motion bento's shared parts: the seeded chaos schedule, the tiles' logical state, the springs and colours, and the frame meter. No UI framework."
+
+[dependencies]
+procwatch = { workspace = true }
+
+[target.'cfg(not(windows))'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+rune-win32 = { workspace = true }
+
+[lints]
+workspace = true

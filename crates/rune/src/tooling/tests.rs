@@ -1,5 +1,4 @@
 use super::*;
-use crate::time::Instant;
 
 #[test]
 fn trace_annotations_from_hidden_poll_survive_idle_catch_up_once() {
@@ -8,7 +7,7 @@ fn trace_annotations_from_hidden_poll_survive_idle_catch_up_once() {
         launch: "hidden".into(), width: 100.0, height: 100.0, hz: 60.0, scale: 1.0,
     });
     rt.scene.set_trace(Some(trace));
-    rt.trace_channels = Some(Default::default());
+    rt.frame.enable_trace_channels(true);
     rt.poll = Some(|pending, _, tx| {
         if !std::mem::take(pending) { return false; }
         tx.trace_event("hidden:ready");
@@ -23,9 +22,9 @@ fn trace_annotations_from_hidden_poll_survive_idle_catch_up_once() {
     rt.frame_split(1.0, 0.0);
     rt.frame(0.02);
     assert_eq!(rt.events, ["hidden:ready"]);
-    assert_eq!(rt.trace_channels.as_ref().unwrap()["shell.width"], ("position", 40.0));
+    assert_eq!(rt.frame.trace_channels().unwrap()["shell.width"], ("position", 40.0));
     rt.scene.take_trace().unwrap().flush().unwrap();
-    let lines: Vec<Value> = buffer.contents().lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+    let lines: Vec<Value> = buffer.contents().lines().map(|s| rune_json::parse_owned(s).unwrap()).collect();
     assert_eq!(lines.iter().filter(|line| line["ev"] == json!(["hidden:ready"])).count(), 1);
 }
 
@@ -42,7 +41,7 @@ fn trace_annotations_reach_both_writers_once() {
         launch: "pill".into(), width: 100.0, height: 100.0, hz: 60.0, scale: 1.0,
     });
     rt.scene.set_trace(Some(trace));
-    rt.trace_channels = Some(Default::default());
+    rt.frame.enable_trace_channels(true);
     let path = std::env::temp_dir().join(format!("rune-annotations-{}.jsonl", std::process::id()));
     {
         let mut trace = Trace::open(&path, rt.viewport, 60.0, 1.0);
@@ -68,7 +67,7 @@ fn trace_annotations_reach_both_writers_once() {
     let tooling = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     for text in [tooling, buffer.contents()] {
-        let lines: Vec<Value> = text.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+        let lines: Vec<Value> = text.lines().map(|s| rune_json::parse_owned(s).unwrap()).collect();
         let chip = lines[1]["m"].as_array().unwrap().iter().find(|m| m["nm"] == "chip:Area").unwrap();
         assert_eq!(chip["cls"], "gpui");
         assert_eq!(chip["host"], "pill");
@@ -96,14 +95,14 @@ fn native_traces_add_target_and_present_times_without_changing_other_fields() {
     let run = |name: &str, timed: bool| {
         let mut rt = Runtime::new(false, view, (100.0, 100.0), Env { scale: 1.0, system_dark: true });
         let path = std::env::temp_dir().join(format!("rune-present-{name}-{}.jsonl", std::process::id()));
-        let start = Instant::now();
+        let start = crate::time::now();
         let source = std::sync::Arc::new(Presents(Default::default()));
         {
             let mut trace = Trace::open_clock(&path, rt.viewport, 120.0, 1.0, "wall");
             if timed { trace.record_presents(source.clone(), start); }
             for k in 0..3u64 {
                 rt.frame(1.0 / 120.0);
-                let timing = FrameTiming { target_ms: timed.then_some(k as f64 * 8.333), drawable: timed.then_some(k + 1), continuous: k > 0 };
+                let timing = FrameTiming { target_ms: timed.then_some(k as f64 * 8.333), drawable: timed.then_some(k + 1), continuous: k > 0, hz: None };
                 trace.frame_timed(&mut rt, k as f64 * 8.0, 0.0, timing);
                 let at = start + std::time::Duration::from_micros(20_000 + k * 8_333);
                 source.0.lock().unwrap().push((k + 1, Some(at)));
@@ -117,15 +116,15 @@ fn native_traces_add_target_and_present_times_without_changing_other_fields() {
     let timed = run("timed", true);
     let strip = |text: &str| -> Vec<Value> {
         text.lines().map(|l| {
-            let mut v: Value = serde_json::from_str(l).unwrap();
-            for key in ["target_ms", "present_ms", "present_dt_ms"] { v.as_object_mut().unwrap().remove(key); }
+            let mut v: Value = rune_json::parse_owned(l).unwrap();
+            for key in ["target_ms", "present_ms", "present_dt_ms"] { v.remove(key); }
             if let Some(q) = v.get_mut("quality") { q["cpu_ms"] = 0.into(); }
             v
         }).collect()
     };
     assert_eq!(strip(&plain), strip(&timed), "present timing only adds fields");
     assert!(!plain.contains("present_ms") && !plain.contains("target_ms"), "untimed frames keep the old format");
-    let frames: Vec<Value> = timed.lines().skip(1).map(|l| serde_json::from_str(l).unwrap()).collect();
+    let frames: Vec<Value> = timed.lines().skip(1).map(|l| rune_json::parse_owned(l).unwrap()).collect();
     assert_eq!(frames.len(), 3, "every held line is written when the trace ends");
     assert_eq!(frames[1]["target_ms"], 8.333);
     assert_eq!(frames[1]["present_ms"], 28.333);
@@ -166,9 +165,6 @@ fn marks_are_inert_events_that_times_can_name() {
     assert_eq!(unmarked.frames, 96, "without an end mark, one second after the last event (the tap's release at 0.58 s)");
 }
 
-/// Headless runs publish the process's `headless_run`, so tests that render one take turns.
-static HEADLESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[test]
 fn mark_names_win_over_offsets_and_offsets_must_be_complete() {
     let script = parse_script(json!([
@@ -199,7 +195,8 @@ fn mark_names_win_over_offsets_and_offsets_must_be_complete() {
 
 #[test]
 fn duration_and_out_select_headless_png_output_unless_native() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     let args = |v: &[&str]| Args::parse_from(v.iter().map(|s| (*s).into()).collect());
     for flags in [vec!["--out", "frames"], vec!["--duration", "auto"], vec!["--duration", "auto", "--out", "frames"]] {
         assert!(args(&flags).headless());
@@ -227,8 +224,29 @@ fn duration_and_out_select_headless_png_output_unless_native() {
 }
 
 #[test]
+fn headless_runs_report_each_frame_to_on_frame_encoded() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
+    let snap = std::env::temp_dir().join(format!("rune-encoded-{}.png", std::process::id()));
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = seen.clone();
+    let app = crate::App::new(AppSpec::new("encoded", (8.0, 8.0), || (), |_, _| crate::el())).on_frame_encoded(move |f| {
+        log.borrow_mut().push((f.seq(), f.outcome(), f.window().map(str::to_owned), f.refresh_hz(), f.started().is_some(), f.update_ms(), f.encode_ms()));
+    });
+    headless(app, Args { snap: Some(snap.clone()), at: Some(0.1), fps: 30.0, scale: Some(1.0), ..Default::default() });
+    std::fs::remove_file(snap).unwrap();
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 4, "frames 0 to 3 at 30 fps: {seen:?}");
+    for (i, (seq, outcome, window, hz, started, update, encode)) in seen.iter().enumerate() {
+        assert_eq!((*seq, *outcome, window.as_deref(), *hz, *started), (i as u64, crate::FrameOutcome::Drawn, Some("main"), Some(30.0), true));
+        assert!(update.is_some_and(|ms| ms >= 0.0) && encode.is_some_and(|ms| ms >= 0.0));
+    }
+}
+
+#[test]
 fn single_window_snapshots_honor_transparency_and_physical_size() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     let dir = std::env::temp_dir().join(format!("rune-window-options-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let render = |name: &str, options: crate::WindowOptions, size: Option<(f32, f32)>, legacy: bool| {
@@ -238,14 +256,14 @@ fn single_window_snapshots_honor_transparency_and_physical_size() {
         let snap = dir.join(format!("{name}.png"));
         let args = Args { snap: Some(snap.clone()), scale: Some(2.0), size, ..Default::default() };
         if legacy { headless_configured(app, args, false); } else { headless(app, args); }
-        (std::fs::read(&snap).unwrap(), image::open(snap).unwrap().into_rgba8())
+        (std::fs::read(&snap).unwrap(), crate::tooling::test_png::open(snap).unwrap())
     };
     let plain = render("plain", crate::WindowOptions::default(), None, false);
     let legacy = render("legacy", crate::WindowOptions::default(), None, true);
     assert_eq!(plain.0, legacy.0, "default windows retain byte-identical PNG output");
     assert_eq!(plain.1.dimensions(), (40, 24));
     assert!(plain.1.pixels().all(|p| p[3] == 255));
-    let options = crate::WindowOptions { transparent: true, physical_size: Some((80, 60)), ..Default::default() };
+    let options = { let mut __o: crate::WindowOptions = Default::default(); __o.transparent = true; __o.physical_size = Some((80, 60)); __o };
     let transparent = render("transparent", options.clone(), None, false).1;
     assert_eq!(transparent.dimensions(), (80, 60));
     assert_eq!(transparent.get_pixel(0, 0)[3], 0);
@@ -257,20 +275,21 @@ fn single_window_snapshots_honor_transparency_and_physical_size() {
 
 #[test]
 fn window_resizes_move_the_headless_viewport_on_the_virtual_clock() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     let dir = std::env::temp_dir().join(format!("rune-window-resize-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("script.json");
     std::fs::write(&script, r#"[{"t": 0.1, "type": "tap", "key": "grow"}]"#).unwrap();
     let viewport = |name: &str, instant: bool, at: &str| {
         let spec = AppSpec::new("resize", (300.0, 400.0), || false, |_, _| crate::el().key("root").w_full().h_full()
-            .child(crate::el().key("grow").size(50.0, 50.0).on_press_tx(|instant: &mut bool, tx| {
+            .child(crate::el().key("grow").size(50.0, 50.0).on_press(|instant: &mut bool, tx: &mut Tx| {
                 if *instant { tx.resize_window_instant((300.0, 600.0)) } else { tx.resize_window((300.0, 600.0)) }
             })));
         let tree = dir.join(format!("{name}.json"));
         let args = ["--script", script.to_str().unwrap(), "--scale", "1", "--fps", "60", "--at", at, "--tree", tree.to_str().unwrap()];
         headless(crate::App::new(spec).init(move || instant), Args::parse_from(args.map(String::from).into()));
-        let tree: Value = serde_json::from_str(&std::fs::read_to_string(tree).unwrap()).unwrap();
+        let tree: Value = rune_json::parse_owned(&std::fs::read_to_string(tree).unwrap()).unwrap();
         let size = tree["viewport"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
         (size[0], size[1])
     };
@@ -289,7 +308,8 @@ fn window_resizes_move_the_headless_viewport_on_the_virtual_clock() {
 
 #[test]
 fn a_scripted_resize_steps_the_viewport_with_the_hand() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     let dir = std::env::temp_dir().join(format!("rune-script-resize-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("script.json");
@@ -299,7 +319,7 @@ fn a_scripted_resize_steps_the_viewport_with_the_hand() {
         let tree = dir.join(format!("{at}.json"));
         let args = ["--script", script.to_str().unwrap(), "--scale", "1", "--fps", "60", "--at", at, "--tree", tree.to_str().unwrap()];
         headless(crate::App::new(spec), Args::parse_from(args.map(String::from).into()));
-        let tree: Value = serde_json::from_str(&std::fs::read_to_string(tree).unwrap()).unwrap();
+        let tree: Value = rune_json::parse_owned(&std::fs::read_to_string(tree).unwrap()).unwrap();
         let size = tree["viewport"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
         (size[0], size[1])
     };
@@ -312,7 +332,8 @@ fn a_scripted_resize_steps_the_viewport_with_the_hand() {
 
 #[test]
 fn fit_content_height_follows_the_content() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     let dir = std::env::temp_dir().join(format!("rune-fit-content-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("script.json");
@@ -324,7 +345,7 @@ fn fit_content_height_follows_the_content() {
         let tree = dir.join(format!("{name}.json"));
         let args = ["--script", script.to_str().unwrap(), "--scale", "2", "--fps", "60", "--at", at, "--tree", tree.to_str().unwrap()];
         headless(crate::App::new(spec).fit_content_height(), Args::parse_from(args.map(String::from).into()));
-        let tree: Value = serde_json::from_str(&std::fs::read_to_string(tree).unwrap()).unwrap();
+        let tree: Value = rune_json::parse_owned(&std::fs::read_to_string(tree).unwrap()).unwrap();
         let size = tree["viewport"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
         (size[0], size[1])
     };
@@ -337,7 +358,8 @@ fn fit_content_height_follows_the_content() {
 
 #[test]
 fn snapshots_leave_the_playground_out_unless_asked() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     let dir = std::env::temp_dir().join(format!("rune-playground-snap-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     fn view(n: &u32, _: &mut Cx<u32>) -> crate::El {
@@ -359,7 +381,8 @@ fn snapshots_leave_the_playground_out_unless_asked() {
 
 #[test]
 fn apps_read_the_headless_run_from_init() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     let dir = std::env::temp_dir().join(format!("rune-run-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("script.json");
@@ -389,7 +412,8 @@ fn apps_read_the_headless_run_from_init() {
 
 #[test]
 fn video_streams_every_frame_into_ffmpeg() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     if std::process::Command::new("ffprobe").arg("-version").output().is_err() {
         eprintln!("skipped: ffmpeg and ffprobe aren't installed");
         return;
@@ -403,16 +427,14 @@ fn video_streams_every_frame_into_ffmpeg() {
             .child(crate::el().absolute(0.0, 0.0).size(10.0, 10.0).fill(crate::oklch(0.6, 0.2, 30.0))));
         let args = ["--video", path.to_str().unwrap(), "--frames", "12", "--scale", "1", "--fps", "30",
             "--out", out.to_str().unwrap(), "--every", "3", "--snap", snap.to_str().unwrap(), "--at", "0.3"];
-        let app = crate::App::new(spec).window_options(crate::WindowOptions {
-            transparent: extension == "mov", ..Default::default()
-        });
+        let app = crate::App::new(spec).window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.transparent = extension == "mov"; __o });
         headless(app, Args::parse_from(args.map(String::from).into()));
         let probe = std::process::Command::new("ffprobe")
             .args(["-v", "error", "-count_frames", "-select_streams", "v:0",
                 "-show_entries", "stream=codec_name,width,height,nb_read_frames,r_frame_rate", "-of", "json"])
             .arg(&path).output().unwrap();
         assert!(probe.status.success(), "{}", String::from_utf8_lossy(&probe.stderr));
-        let probe: Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let probe: Value = rune_json::parse_owned(std::str::from_utf8(&probe.stdout).unwrap()).unwrap();
         let stream = &probe["streams"][0];
         assert_eq!(stream["codec_name"], codec);
         assert_eq!(stream["width"], width, "420 formats pad odd sizes; ProRes does not");
@@ -438,11 +460,12 @@ fn video_streams_every_frame_into_ffmpeg() {
 
 #[test]
 fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     let dir = std::env::temp_dir().join(format!("rune-desktop-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(240, 160, ::image::Rgba([128, 128, 128, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(240, 160, [128, 128, 128, 255]).save(&backdrop).unwrap();
     let script = dir.join("script.json");
     // A click on the back window gives it the keyboard and brings it to the front.
     std::fs::write(&script, r#"[{"t": 0.1, "type": "tap", "x": 45, "y": 35}]"#).unwrap();
@@ -453,19 +476,19 @@ fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
         let snap = dir.join(name);
         let args = ["--desktop", backdrop.to_str().unwrap(), "--script", script.to_str().unwrap(),
             "--scale", "2", "--at", "0.5", "--snap", snap.to_str().unwrap()];
-        crate::run_windows_with_args(crate::RunOptions::default(), args.map(String::from), move |displays| {
+        let run = crate::try_run_windows_with_args_report(crate::RunOptions::default(), args.map(String::from), move |displays| {
             assert_eq!(displays[0].size, (240, 160), "one display the backdrop's size");
-            [crate::WindowSpec::new("back", fill()).state(red).options(crate::WindowOptions {
-                position: Some((40, 40)), physical_size: Some((100, 60)), ..Default::default()
-            }), crate::WindowSpec::new("panel", fill()).state(blue).configured_options(crate::WindowOptions {
-                borderless: true, position: Some((160, 100)), physical_size: Some((40, 40)), ..Default::default()
-            }.macos(crate::MacWindowOptions::default().shadow(false)))]
-        });
-        std::fs::read(snap).unwrap()
+            [crate::WindowSpec::new("back", fill()).state(red).options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((40, 40)); __o.physical_size = Some((100, 60)); __o }), crate::WindowSpec::new("panel", fill()).state(blue).options(
+                crate::WindowOptions::default().borderless(true).position((160, 100)).physical_size((40, 40)).macos(|m| m.shadow(false)),
+            )]
+        }).unwrap().expect("desktop run returns headless report");
+        (std::fs::read(snap).unwrap(), run)
     };
-    let bytes = render("a.png");
-    assert_eq!(bytes, render("b.png"), "byte-identical across runs");
-    let png = ::image::load_from_memory(&bytes).unwrap().into_rgba8();
+    let (bytes, first_run) = render("a.png");
+    let (second_bytes, run) = render("b.png");
+    assert_eq!(bytes, second_bytes, "byte-identical across runs");
+    assert!(!std::ptr::eq(first_run, run), "consecutive runs return distinct reports");
+    let png = crate::tooling::test_png::load_from_memory(&bytes).unwrap();
     let px = |x: u32, y: u32| png.get_pixel(x, y).0;
     assert_eq!(png.dimensions(), (240, 160));
     // The back window covers points (20, 20) to (70, 50); the panel (80, 50) to (100, 70).
@@ -478,7 +501,7 @@ fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
     assert!(below[0] < 112 && below[0] == below[2], "a soft shadow under the window: {below:?}");
     assert_eq!(px(180, 146), [128, 128, 128, 255], "no shadow when the window asks for none");
     assert_eq!(px(4, 156), [128, 128, 128, 255], "the backdrop elsewhere");
-    let run = headless_run().unwrap();
+    assert!(headless_run().is_none(), "try_run_windows_with_args_report must not leave headless_run() latched");
     assert_eq!(run.desktop(), Some(backdrop.as_path()));
     let frames = run.windows_at(0.5);
     let back = frames.iter().find(|f| f.key == "back").unwrap();
@@ -489,8 +512,10 @@ fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
 
 /// A `--desktop` window whose key handler does `act` to another window.
 struct Pair { name: &'static str, color: crate::Color, other: Option<crate::AppHandle<Pair>>, act: fn(&crate::AppHandle<Pair>, &mut crate::Tx) }
-/// The windows `Pair`'s key handler ran in, in order.
-static KEYED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+    static KEYED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    static REOPENED: std::cell::RefCell<Vec<(&'static str, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 const RED: crate::Color = crate::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
 const GREEN: crate::Color = crate::Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
 const BLUE: crate::Color = crate::Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
@@ -498,7 +523,7 @@ const BLUE: crate::Color = crate::Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
 fn pair(name: &'static str, color: crate::Color, other: Option<crate::AppHandle<Pair>>, act: fn(&crate::AppHandle<Pair>, &mut crate::Tx), options: crate::WindowOptions) -> (crate::WindowSpec<Pair>, crate::AppHandle<Pair>) {
     let spec = AppSpec {
         on_key: Some(|p: &mut Pair, _: &crate::KeyEvent, tx: &mut crate::Tx| {
-            KEYED.lock().unwrap().push(p.name);
+            KEYED.with(|k| k.borrow_mut().push(p.name));
             if let Some(other) = &p.other { (p.act)(other, tx); }
             true
         }),
@@ -511,27 +536,27 @@ fn pair(name: &'static str, color: crate::Color, other: Option<crate::AppHandle<
 }
 
 /// Runs `windows` over a grey 120x80-point backdrop at scale 2: the snap at `at`, and the run.
-fn desktop_case(name: &str, script: &str, at: f64, extra: &[&str], windows: impl FnOnce() -> Vec<crate::AnyWindowSpec> + 'static) -> (::image::RgbaImage, &'static HeadlessRun) {
+fn desktop_case(name: &str, script: &str, at: f64, extra: &[&str], windows: impl FnOnce() -> Vec<crate::AnyWindowSpec> + 'static) -> (crate::tooling::test_png::RgbaImage, &'static HeadlessRun) {
     let dir = std::env::temp_dir().join(format!("rune-desktop-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(240, 160, ::image::Rgba([128, 128, 128, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(240, 160, [128, 128, 128, 255]).save(&backdrop).unwrap();
     let (script_path, snap) = (dir.join("script.json"), dir.join("snap.png"));
     std::fs::write(&script_path, script).unwrap();
-    KEYED.lock().unwrap().clear();
+    KEYED.with(|k| k.borrow_mut().clear());
     let at = at.to_string();
     let mut args = vec!["--desktop", backdrop.to_str().unwrap(), "--script", script_path.to_str().unwrap(),
         "--scale", "2", "--fps", "10", "--at", &at, "--snap", snap.to_str().unwrap()];
     args.extend_from_slice(extra);
-    crate::run_windows_with_args(crate::RunOptions::default(), args.into_iter().map(String::from).collect::<Vec<_>>(), move |_| windows());
-    let png = ::image::open(&snap).unwrap().into_rgba8();
+    let run = crate::try_run_windows_with_args_report(crate::RunOptions::default(), args.into_iter().map(String::from).collect::<Vec<_>>(), move |_| windows()).unwrap().unwrap();
+    let png = crate::tooling::test_png::open(&snap).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    (png, headless_run().unwrap())
+    (png, run)
 }
 
 /// Window pixels at (20, 20) to (120, 80) of the output, and at (160, 40) to (220, 100).
-fn left() -> crate::WindowOptions { crate::WindowOptions { position: Some((20, 20)), physical_size: Some((100, 60)), ..Default::default() } }
-fn right() -> crate::WindowOptions { crate::WindowOptions { position: Some((160, 40)), physical_size: Some((60, 60)), ..Default::default() } }
+fn left() -> crate::WindowOptions { crate::WindowOptions::default().position((20, 20)).physical_size((100, 60)) }
+fn right() -> crate::WindowOptions { crate::WindowOptions::default().position((160, 40)).physical_size((60, 60)) }
 fn focus_of(run: &HeadlessRun, t: f64, key: &str) -> (bool, bool) {
     let f = run.windows_at(t).into_iter().find(|f| f.key == key).unwrap();
     (f.visible, f.focused)
@@ -539,7 +564,8 @@ fn focus_of(run: &HeadlessRun, t: f64, key: &str) -> (bool, bool) {
 
 #[test]
 fn desktop_frame_shows_what_a_handler_did_to_another_window_that_frame() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     // The launcher's Return updates and focuses the notes window and closes the launcher;
     // the frame of that key shows the new note in the focused window.
     let (png, run) = desktop_case("stale", r#"[{"t": 0.1, "type": "key", "name": "Enter"}]"#, 0.1, &[], || {
@@ -551,15 +577,16 @@ fn desktop_frame_shows_what_a_handler_did_to_another_window_that_frame() {
         }, right());
         vec![notes.boxed(), launcher.boxed()]
     });
-    assert_eq!(*KEYED.lock().unwrap(), ["launcher"]);
+    assert_eq!(KEYED.with(|k| k.borrow().clone()), ["launcher"]);
     let p = png.get_pixel(70, 50).0;
     assert!(p[1] > 245 && p[0] < 10, "the note changed in this frame: {p:?}");
-    assert_eq!((focus_of(&run, 0.1, "notes"), focus_of(&run, 0.1, "launcher")), ((true, true), (false, false)));
+    assert_eq!((focus_of(run, 0.1, "notes"), focus_of(run, 0.1, "launcher")), ((true, true), (false, false)));
 }
 
 #[test]
 fn desktop_window_closing_itself_on_blur_closes_in_that_frame() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     // Return in `a` focuses `b`, which blurs `a`, whose on_focus closes it.
     let script = r#"[{"t": 0.1, "type": "tap", "x": 30, "y": 25}, {"t": 0.2, "type": "key", "name": "Enter"}]"#;
     let (png, run) = desktop_case("blur", script, 0.2, &[], || {
@@ -567,25 +594,26 @@ fn desktop_window_closing_itself_on_blur_closes_in_that_frame() {
         let (a, _) = pair("a", RED, Some(handle), |b, _| b.focus(), left());
         vec![a.on_focus(|_, focused, tx| if !focused { tx.close_window() }).boxed(), b.boxed()]
     });
-    assert_eq!(focus_of(&run, 0.1, "a"), (true, true));
-    assert_eq!((focus_of(&run, 0.2, "a"), focus_of(&run, 0.2, "b")), ((false, false), (true, true)));
+    assert_eq!(focus_of(run, 0.1, "a"), (true, true));
+    assert_eq!((focus_of(run, 0.2, "a"), focus_of(run, 0.2, "b")), ((false, false), (true, true)));
     assert_eq!(png.get_pixel(40, 50).0, [128, 128, 128, 255], "a is gone from the frame");
 
     // The last shown window closes; losing the keyboard, it opens `c`, which shows at once.
     let (png, run) = desktop_case("blur-open", r#"[{"t": 0.1, "type": "key", "name": "Enter"}]"#, 0.1, &[], || {
-        let (c, handle) = pair("c", BLUE, None, |_, _| {}, crate::WindowOptions { visible: false, ..right() });
+        let (c, handle) = pair("c", BLUE, None, |_, _| {}, { let mut __o: crate::WindowOptions = right(); __o.visible = false; __o });
         let (a, _) = pair("a", RED, Some(handle), |_, tx| tx.close_window(), left());
         let a = a.on_focus(|p, focused, _| if !focused && let Some(c) = &p.other { c.open() });
         vec![c.boxed(), a.boxed()]
     });
-    assert_eq!((focus_of(&run, 0.1, "a"), focus_of(&run, 0.1, "c")), ((false, false), (true, true)));
+    assert_eq!((focus_of(run, 0.1, "a"), focus_of(run, 0.1, "c")), ((false, false), (true, true)));
     let p = png.get_pixel(190, 70).0;
     assert!(p[2] > 245 && p[0] < 10, "c draws in that frame: {p:?}");
 }
 
 #[test]
 fn desktop_click_on_the_backdrop_deactivates_the_app_until_it_refocuses() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     // As on macOS, a click on the desktop activates another app: no window has focus and
     // keys go nowhere until the app is active again.
     let script = r#"[{"t": 0.1, "type": "tap", "x": 110, "y": 75}, {"t": 0.2, "type": "key", "name": "Enter"},
@@ -596,38 +624,36 @@ fn desktop_click_on_the_backdrop_deactivates_the_app_until_it_refocuses() {
     let (_, run) = desktop_case("inactive", script, 0.2, &["--tree", tree.to_str().unwrap()], || {
         vec![pair("a", RED, None, |_, _| {}, left()).0.boxed()]
     });
-    let tree: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(tree["windows"][0]["focused"], json!(false), "--tree reports no focus while inactive");
-    assert_eq!(focus_of(&run, 0.0, "a"), (true, true));
-    assert_eq!(focus_of(&run, 0.2, "a"), (true, false));
-    assert!(KEYED.lock().unwrap().is_empty(), "keys while inactive go to another app");
+    assert_eq!(focus_of(run, 0.0, "a"), (true, true));
+    assert_eq!(focus_of(run, 0.2, "a"), (true, false));
+    assert!(KEYED.with(|k| k.borrow().is_empty()), "keys while inactive go to another app");
 
     let (_, run) = desktop_case("inactive", script, 0.5, &[], || vec![pair("a", RED, None, |_, _| {}, left()).0.boxed()]);
-    assert_eq!(focus_of(&run, 0.3, "a"), (true, true));
-    assert_eq!(*KEYED.lock().unwrap(), ["a"], "only the key after refocusing lands");
+    assert_eq!(focus_of(run, 0.3, "a"), (true, true));
+    assert_eq!(KEYED.with(|k| k.borrow().clone()), ["a"], "only the key after refocusing lands");
 }
 
 #[test]
 fn desktop_click_through_window_never_takes_the_keyboard() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     // `a` opens and focuses a click-through HUD; `a` keeps the keyboard.
     let script = r#"[{"t": 0.1, "type": "key", "name": "Enter"}, {"t": 0.2, "type": "key", "name": "Enter"}]"#;
     let (_, run) = desktop_case("hud", script, 0.3, &[], || {
-        let hud = crate::WindowOptions { visible: false, click_through: true, borderless: true, ..right() };
+        let hud = { let mut __o: crate::WindowOptions = right(); __o.visible = false; __o.click_through = true; __o.borderless = true; __o };
         let (hud, handle) = pair("hud", BLUE, None, |_, _| {}, hud);
         let (a, _) = pair("a", RED, Some(handle), |hud, _| { hud.open(); hud.focus(); }, left());
         vec![a.boxed(), hud.boxed()]
     });
-    assert_eq!((focus_of(&run, 0.1, "a"), focus_of(&run, 0.1, "hud")), ((true, true), (true, false)));
-    assert_eq!(*KEYED.lock().unwrap(), ["a", "a"]);
+    assert_eq!((focus_of(run, 0.1, "a"), focus_of(run, 0.1, "hud")), ((true, true), (true, false)));
+    assert_eq!(KEYED.with(|k| k.borrow().clone()), ["a", "a"]);
 }
 
-/// The reopen hooks that ran: window, `has_visible_windows`.
-static REOPENED: std::sync::Mutex<Vec<(&'static str, bool)>> = std::sync::Mutex::new(Vec::new());
-
 /// Reopen hooks for `closer`: each records the reopen.
-fn record(p: &mut Pair, visible: bool, _: &mut crate::Tx) -> bool { REOPENED.lock().unwrap().push((p.name, visible)); false }
+fn record(p: &mut Pair, visible: bool, _: &mut crate::Tx) -> bool { REOPENED.with(|r| r.borrow_mut().push((p.name, visible))); false }
 fn handle(p: &mut Pair, visible: bool, tx: &mut crate::Tx) -> bool { record(p, visible, tx); true }
 /// Opens the other window and leaves the rest to the default.
 fn open_other(p: &mut Pair, visible: bool, tx: &mut crate::Tx) -> bool {
@@ -637,7 +663,7 @@ fn open_other(p: &mut Pair, visible: bool, tx: &mut crate::Tx) -> bool {
 
 /// A `keep_running` window that closes on any key, with `hook` as its `on_reopen`.
 fn closer_with(name: &'static str, color: crate::Color, other: Option<crate::AppHandle<Pair>>,
-    hook: fn(&mut Pair, bool, &mut crate::Tx) -> bool, options: crate::ConfiguredWindowOptions) -> (crate::AnyWindowSpec, crate::AppHandle<Pair>) {
+    hook: fn(&mut Pair, bool, &mut crate::Tx) -> bool, options: crate::WindowOptions) -> (crate::AnyWindowSpec, crate::AppHandle<Pair>) {
     let spec = AppSpec {
         on_key: Some(|_: &mut Pair, _: &crate::KeyEvent, tx: &mut crate::Tx| { tx.close_window(); true }),
         ..AppSpec::new("closer", (1.0, 1.0), || Pair { name: "", color: crate::Color::TRANSPARENT, other: None, act: |_, _| {} },
@@ -645,94 +671,99 @@ fn closer_with(name: &'static str, color: crate::Color, other: Option<crate::App
     };
     let app = crate::App::new(spec).init(move || Pair { name, color, other, act: |_, _| {} }).keep_running().on_reopen(hook);
     let handle = app.handle();
-    (crate::WindowSpec::from_app(name, app).configured_options(options).boxed(), handle)
+    (crate::WindowSpec::from_app(name, app).options(options).boxed(), handle)
 }
 
 /// `closer_with` that records reopens, handling them when `handles`.
-fn closer(name: &'static str, color: crate::Color, handles: bool, options: crate::ConfiguredWindowOptions) -> crate::AnyWindowSpec {
+fn closer(name: &'static str, color: crate::Color, handles: bool, options: crate::WindowOptions) -> crate::AnyWindowSpec {
     closer_with(name, color, None, if handles { handle } else { record }, options).0
 }
 
 /// Runs `windows` on a headless desktop with `script`, as `desktop_case` does.
 fn reopen_case(script: &str, accessory: bool, windows: impl FnOnce() -> Vec<crate::AnyWindowSpec> + 'static) -> &'static HeadlessRun {
-    REOPENED.lock().unwrap().clear();
-    let dir = std::env::temp_dir().join(format!("rune-reopen-{}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    REOPENED.with(|r| r.borrow_mut().clear());
+    let dir = std::env::temp_dir().join(format!("rune-reopen-{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).unwrap();
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(240, 160, ::image::Rgba([128, 128, 128, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(240, 160, [128, 128, 128, 255]).save(&backdrop).unwrap();
     let (script_path, tree) = (dir.join("script.json"), dir.join("tree.json"));
     std::fs::write(&script_path, script).unwrap();
     let args = ["--desktop", backdrop.to_str().unwrap(), "--script", script_path.to_str().unwrap(),
         "--scale", "2", "--fps", "10", "--tree", tree.to_str().unwrap()];
-    let options = crate::RunOptions { accessory, ..Default::default() };
-    crate::run_windows_with_args(options, args.map(String::from), move |_| windows());
+    let options = crate::RunOptions { accessory };
+    let run = crate::try_run_windows_with_args_report(options, args.map(String::from), move |_| windows()).unwrap().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    headless_run().unwrap()
+    run
 }
 
 #[test]
 fn desktop_reopen_shows_the_window_closed_last_with_the_keyboard() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     // Enter closes `b` (on top, with the keyboard), then `a`; reopening brings back `a`.
     let script = r#"[{"t": 0.1, "type": "key", "name": "Enter"}, {"t": 0.2, "type": "key", "name": "Enter"},
         {"t": 0.3, "reopen": true}]"#;
-    let run = reopen_case(script, false, || vec![closer("a", RED, false, left().macos(Default::default())),
-        closer("b", BLUE, false, right().macos(Default::default()))]);
+    let run = reopen_case(script, false, || vec![closer("a", RED, false, left()),
+        closer("b", BLUE, false, right())]);
     assert_eq!((focus_of(run, 0.2, "a"), focus_of(run, 0.2, "b")), ((false, false), (false, false)));
     assert_eq!((focus_of(run, 0.3, "a"), focus_of(run, 0.3, "b")), ((true, true), (false, false)));
-    assert_eq!(*REOPENED.lock().unwrap(), [("a", false), ("b", false)], "every hook runs, before the default");
+    assert_eq!(REOPENED.with(|r| r.borrow().clone()), [("a", false), ("b", false)], "every hook runs, before the default");
     assert!(run.events().iter().any(|e| matches!(e.event, ScriptEvent::Reopen)));
 }
 
 #[test]
 fn desktop_reopen_with_a_window_showing_changes_nothing() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     let script = r#"[{"t": 0.1, "type": "key", "name": "Enter"}, {"t": 0.2, "reopen": true}]"#;
-    let run = reopen_case(script, false, || vec![closer("a", RED, false, left().macos(Default::default())),
-        closer("b", BLUE, false, right().macos(Default::default()))]);
+    let run = reopen_case(script, false, || vec![closer("a", RED, false, left()),
+        closer("b", BLUE, false, right())]);
     assert_eq!((focus_of(run, 0.2, "a"), focus_of(run, 0.2, "b")), ((true, true), (false, false)));
-    assert_eq!(*REOPENED.lock().unwrap(), [("a", true), ("b", true)]);
+    assert_eq!(REOPENED.with(|r| r.borrow().clone()), [("a", true), ("b", true)]);
 }
 
 #[test]
 fn desktop_reopen_default_sees_what_the_hooks_did() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     // `a` closes, then `b`, so `b` would come back; but `b`'s hook opens `a` and leaves
     // the rest to the default, which then finds a window showing.
     let script = r#"[{"t": 0.1, "type": "tap", "x": 30, "y": 25}, {"t": 0.2, "type": "key", "name": "Enter"},
         {"t": 0.3, "type": "key", "name": "Enter"}, {"t": 0.4, "reopen": true}]"#;
     let run = reopen_case(script, false, || {
-        let (a, handle) = closer_with("a", RED, None, record, left().macos(Default::default()));
-        let (b, _) = closer_with("b", BLUE, Some(handle), open_other, right().macos(Default::default()));
+        let (a, handle) = closer_with("a", RED, None, record, left());
+        let (b, _) = closer_with("b", BLUE, Some(handle), open_other, right());
         vec![a, b]
     });
     assert_eq!((focus_of(run, 0.3, "a"), focus_of(run, 0.3, "b")), ((false, false), (false, false)), "both closed");
     assert_eq!((focus_of(run, 0.4, "a"), focus_of(run, 0.4, "b")), ((true, true), (false, false)));
-    assert_eq!(*REOPENED.lock().unwrap(), [("a", false), ("b", false)]);
+    assert_eq!(REOPENED.with(|r| r.borrow().clone()), [("a", false), ("b", false)]);
 }
 
 #[test]
 fn desktop_reopen_hook_that_handles_it_skips_the_default() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     let script = r#"[{"t": 0.1, "type": "key", "name": "Enter"}, {"t": 0.2, "reopen": true}]"#;
-    let run = reopen_case(script, false, || vec![closer("a", RED, true, left().macos(Default::default()))]);
+    let run = reopen_case(script, false, || vec![closer("a", RED, true, left())]);
     assert_eq!(focus_of(run, 0.2, "a"), (false, false));
-    assert_eq!(*REOPENED.lock().unwrap(), [("a", false)]);
+    assert_eq!(REOPENED.with(|r| r.borrow().clone()), [("a", false)]);
 }
 
 #[test]
 fn desktop_reopen_never_brings_back_a_launcher_or_an_accessory_app_window() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     // The launcher closes last, so a launcher-blind rule would pick it; `a` comes back.
     let launcher = || {
-        let mut options = crate::WindowOptions::launcher_panel();
         let (position, physical_size) = (right().position, right().physical_size);
-        options.options = crate::WindowOptions { visible: true, position, physical_size, ..options.options };
+        let options = { let mut __o: crate::WindowOptions = crate::WindowOptions::launcher_panel(); __o.visible = true; __o.position = position; __o.physical_size = physical_size; __o };
         closer("launcher", BLUE, false, options)
     };
     let script = r#"[{"t": 0.1, "type": "tap", "x": 30, "y": 25}, {"t": 0.2, "type": "key", "name": "Enter"},
         {"t": 0.3, "type": "tap", "x": 95, "y": 35}, {"t": 0.4, "type": "key", "name": "Enter"}, {"t": 0.5, "reopen": true}]"#;
-    let run = reopen_case(script, false, move || vec![closer("a", RED, false, left().macos(Default::default())), launcher()]);
+    let run = reopen_case(script, false, move || vec![closer("a", RED, false, left()), launcher()]);
     assert_eq!((focus_of(run, 0.4, "a"), focus_of(run, 0.4, "launcher")), ((false, false), (false, false)), "both closed");
     assert_eq!((focus_of(run, 0.5, "a"), focus_of(run, 0.5, "launcher")), ((true, true), (false, false)));
 
@@ -743,9 +774,9 @@ fn desktop_reopen_never_brings_back_a_launcher_or_an_accessory_app_window() {
 
     // An accessory app's hooks run, but nothing comes back.
     let script = r#"[{"t": 0.1, "type": "key", "name": "Enter"}, {"t": 0.2, "reopen": true}]"#;
-    let run = reopen_case(script, true, || vec![closer("a", RED, false, left().macos(Default::default()))]);
+    let run = reopen_case(script, true, || vec![closer("a", RED, false, left())]);
     assert_eq!(focus_of(run, 0.2, "a"), (false, false));
-    assert_eq!(*REOPENED.lock().unwrap(), [("a", false)]);
+    assert_eq!(REOPENED.with(|r| r.borrow().clone()), [("a", false)]);
 }
 
 #[test]
@@ -756,9 +787,11 @@ fn size_and_scale_must_be_positive() {
     for bad in ["0", "-2", "NaN", "inf", "x"] { assert!(parse_scale(bad).is_err(), "{bad}"); }
 }
 
+#[cfg(feature = "keys-overlay")]
 #[test]
 fn keycaps_draw_over_frames_but_never_enter_the_tree() {
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     let dir = std::env::temp_dir().join(format!("rune-keys-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("script.json");
@@ -795,7 +828,8 @@ fn script_chords_only_fire_global_handlers_even_when_the_window_is_key() {
     assert!(matches!(&script[0].kind, Kind::Shortcut(c) if *c == "cmd+space".parse().unwrap()));
     assert!(matches!(&script[1].kind, Kind::Shortcut(c) if *c == "cmd+k".parse().unwrap()));
 
-    let _turn = HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
     static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let dir = std::env::temp_dir().join(format!("rune-chords-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -865,7 +899,7 @@ fn tree_and_trace_serialize_effects_and_remove_channels() {
     }
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(path).unwrap();
-    let lines: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let lines: Vec<Value> = text.lines().map(|line| rune_json::parse_owned(line).unwrap()).collect();
     let blur = lines[1]["cm"].as_array().unwrap().iter()
         .find(|m| m["name"].as_str().unwrap().ends_with("pill.blur")).unwrap()["id"].as_u64().unwrap();
     let values = lines[2]["c"].as_array().unwrap();
@@ -894,7 +928,7 @@ fn trace_all_names_unkeyed_elements_and_reports_what_animated() {
         }
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(path).unwrap();
-        text.lines().map(|line| serde_json::from_str(line).unwrap()).collect::<Vec<Value>>()
+        text.lines().map(|line| rune_json::parse_owned(line).unwrap()).collect::<Vec<Value>>()
     };
     let keyed = lines(false);
     assert_eq!(keyed[1]["m"].as_array().unwrap().len(), 1, "only the keyed root without --trace-all");
@@ -911,22 +945,22 @@ fn trace_all_names_unkeyed_elements_and_reports_what_animated() {
 #[test]
 fn the_window_title_starts_from_the_spec_and_follows_set_title() {
     fn view(_: &u32, _: &mut Cx<u32>) -> El {
-        crate::el().size(100.0, 100.0).on_press_tx(|n: &mut u32, tx| { *n += 1; tx.set_title(format!("Notes {}", *n % 2)); })
+        crate::el().size(100.0, 100.0).on_press(|n: &mut u32, tx: &mut Tx| { *n += 1; tx.set_title(format!("Notes {}", *n % 2)); })
     }
     let spec = AppSpec::new("Notes", (100.0, 100.0), || 0, view);
     let mut rt = runtime_for(&spec, 0, (100.0, 100.0), Env { scale: 1.0, system_dark: true }, std::sync::Arc::new(|| {}));
     rt.frame(0.0);
     assert_eq!(tree_json(&rt, 0.0)["title"], "Notes");
-    assert_eq!(rt.window_title.take_change(), None, "the window opens with the spec's title");
+    assert_eq!(rt.host.window_title.take_change(), None, "the window opens with the spec's title");
     let press = |rt: &mut Runtime<u32>, t| { rt.pointer_down(50.0, 50.0); rt.pointer_up(50.0, 50.0); rt.frame(t); };
     press(&mut rt, 0.1);
     assert_eq!(tree_json(&rt, 0.1)["title"], "Notes 1");
-    assert_eq!(rt.window_title.take_change(), Some("Notes 1"));
-    assert_eq!(rt.window_title.take_change(), None);
+    assert_eq!(rt.host.window_title.take_change(), Some("Notes 1"));
+    assert_eq!(rt.host.window_title.take_change(), None);
     rt.update(|_, tx| tx.set_title("Notes 1"));
-    assert_eq!(rt.window_title.take_change(), None, "the same title again is no change");
+    assert_eq!(rt.host.window_title.take_change(), None, "the same title again is no change");
     assert!(!rt.update_if(|_, tx| { tx.set_title("Draft"); false }), "the shell shows a title without a frame");
-    assert_eq!(rt.window_title.take_change(), Some("Draft"));
+    assert_eq!(rt.host.window_title.take_change(), Some("Draft"));
 }
 
 #[path = "playground_cli_tests.rs"]
@@ -951,7 +985,7 @@ fn a_trace_says_how_far_scrolling_carries_an_element_when_that_changes() {
     }
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(path).unwrap();
-    let lines: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let lines: Vec<Value> = text.lines().map(|line| rune_json::parse_owned(line).unwrap()).collect();
     let row = lines[1]["m"].as_array().unwrap().iter().find(|m| m["nm"].as_str().unwrap().ends_with("row")).unwrap()["id"].clone();
     assert!(lines[1].get("sc").is_none(), "nothing scrolled yet");
     assert_eq!(lines[2]["sc"], json!([[row, 0.0, 30.0]]));

@@ -1,0 +1,49 @@
+[package]
+name = "rune-i18n"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Message catalogs for Rune apps: keys checked at compile time, catalogs generated from JSON at build time, CLDR plurals, numbers and lists, and the system's preferred languages."
+publish = false
+autotests = false
+
+[features]
+default = ["runtime"]
+# Full runtime translator, CLDR/Intl formatting, locale negotiation, and OS language detection.
+# Disable (`default-features = false, features = ["codegen"]`) in build scripts so host `build.rs`
+# compiles only `rune-json` without `rune-core` or OS bindings.
+runtime = [
+    "dep:rune-json",
+    "dep:rune-core",
+    "dep:rune-win32",
+    "dep:rune-objc",
+    "dep:js-sys",
+    "dep:wasm-bindgen",
+    "dep:web-sys",
+]
+# `rune_i18n::codegen`: turns a folder of JSON catalogs into Rust for an app's build script.
+codegen = ["dep:rune-json"]
+
+[dependencies]
+# Catalogs read from JSON: at build time (`codegen`), and at run time on the web.
+rune-json = { workspace = true, optional = true }
+# The BCP 47 tag rules and OS language-list shapes the runtime reads too.
+rune-core = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true, optional = true }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+rune-objc = { workspace = true, features = ["foundation"], optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+js-sys = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+web-sys = { workspace = true, features = ["Navigator", "Window"], optional = true }
+
+[[test]]
+name = "locale"
+required-features = ["runtime"]
+
+[lints]
+workspace = true

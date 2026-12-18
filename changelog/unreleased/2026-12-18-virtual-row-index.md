@@ -1,0 +1,1 @@
+- **Versioned virtual lists can resolve row keys on demand.** Add `virtual_row_index` with the inverse key lookup to retain measured rows and reveal distant keys without building every key.

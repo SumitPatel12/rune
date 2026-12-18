@@ -1,0 +1,67 @@
+name: clippy
+
+# Fast parallel workspace-wide and Web/Wasm Clippy lints on pull requests enforcing
+# [workspace.lints.clippy] deny lints, with path-filtered `dev` pushes and a 12-hourly schedule
+# warming the read-only `Swatinem/rust-cache` shared keys. Extra feature-matrix Clippy loops run
+# on the 2-hourly sharded cron in linux-windows-tests.yml.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [dev]
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "rust-toolchain.toml"
+      - "tools/**/rust-toolchain.toml"
+      - ".cargo/config.toml"
+      - ".github/workflows/clippy.yml"
+  schedule:
+    - cron: "29 */12 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: clippy-linux
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          cache-on-failure: true
+      - name: Clippy workspace (all targets, no-deps)
+        run: cargo clippy --workspace --all-targets --no-deps
+
+  clippy-wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: clippy-wasm
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          cache-on-failure: true
+      # Enforce only wasm32/WebGL2 disallowed_methods and disallowed_types here; native
+      # `cargo clippy --workspace --all-targets` in `clippy` enforces all workspace lints, and
+      # pre-existing `platform/web/*` `let_underscore_must_use` cleanup is tracked separately.
+      - name: Clippy wasm32 and WebGL2 disallowed APIs
+        run: |
+          cargo clippy -p rune --no-default-features --features full-runtime --target wasm32-unknown-unknown --no-deps -- -A clippy::all -A warnings -A clippy::let_underscore_must_use -D clippy::disallowed_methods -D clippy::disallowed_types
+          cargo clippy -p rune --no-default-features --features full-runtime,webgl --target wasm32-unknown-unknown --no-deps -- -A clippy::all -A warnings -A clippy::let_underscore_must_use -D clippy::disallowed_methods -D clippy::disallowed_types

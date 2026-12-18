@@ -1,1057 +1,4475 @@
-//! The retained tree: view → keyed nodes → Taffy layout at the target state → `rune-motion` Scene.
-//! Animation samples tracks at frame time; it never re-runs view functions.
-//!
-//! Beside Scene's tracks the runtime owns four render-side behaviours that never touch app code:
-//! scroll viewports (offset, momentum, follow-the-end), growth stacks (row heights on a capped
-//! spring, positions derived), streaming word reveals, and text-field carets. Each frame:
-//! queued input → (commit if state changed) → Scene → growth → scroll → reveals → build.
+//! Compatibility shim re-exporting [`rune_runtime::runtime`] and mounting retained
+//! host-integrated unit tests.
 
+#[allow(unused_imports, ambiguous_glob_reexports)]
+pub use rune_runtime::runtime::*;
+#[cfg(not(test))]
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_runtime_paint::runtime::paint;
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_runtime_paint::runtime::paint_probe;
+#[cfg(not(test))]
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_runtime_paint::runtime::text_fill;
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_runtime_paint::paint_ext;
+#[cfg(test)]
+#[allow(unused_imports, ambiguous_glob_reexports)]
+pub use rune_runtime_paint::paint_ext::*;
+#[cfg(not(test))]
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_runtime_a11y::runtime::web;
+#[cfg(any(target_arch = "wasm32", feature = "headless", test))]
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_runtime_a11y::runtime::web_a11y;
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_runtime_a11y::runtime::web_export;
+#[cfg(any(test, target_arch = "wasm32"))]
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_runtime_a11y::runtime::web_runtime;
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_runtime_a11y::web_ext;
+
+pub(crate) mod host_hooks_bootstrap;
+
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::anchor::{
+    anchor_ancestors, anchor_index, anchor_index_live, anchor_index_live_in, step_up,
+};
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::commit::flatten::*;
+#[cfg(test)]
+#[cfg(debug_assertions)]
+#[allow(unused_imports)]
+use self::commit::layout_diagnostics;
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::commit::text_layout::*;
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::commit::{Measured, Measurement, flatten};
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::commit::{prune, relayout, text_layout};
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::cx::COMMITS;
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::input::action::*;
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::input::pointer::CLICK_SLOP;
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::input::primary_selection;
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::input::{
+    app_drag, app_ime, autoscroll, capture, drop as drop_dispatch, focus, focus_machine,
+    gesture as gesture_dispatch, help, hit, hover, hover_delay, key_releases, modal_focus,
+    modifier_keys, physical as physical_dispatch, popup as popup_dispatch, popup_fallback,
+    press_repeat, press_run, titlebar, touch as touch_input,
+};
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::motion::live_check;
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::motion::props::*;
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::motion::reveal_phase::{Arrival, RevealChain, RevealEffect, RevealEvent, RevealPhase};
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::motion::tracks::{
+    SCROLL_DECAY, any_virtual_extent_correction, mark_ancestors, scrolled_delta_f64,
+    virtual_layout_origin_between_in, virtual_omitted_under_in,
+};
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::motion::{content_slide, flights, growth_runs, timer_wake, tracks};
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::node_index::NodeIndex;
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::paint::cache_layer::{
+    ActiveCache, AnotherFrame, NodeCache, RasterPass, RasterPhase, ScaleSettle,
+};
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::paint::helpers::*;
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::paint::inh::{Inh, InhCold, ScaleMotion};
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::paint::soft_edges::{in_fade, inherit_fade};
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::paint::{
+    border as border_paint, content as paint_content, exit_mask, keep as paint_keep, pixel_snap,
+    raster_check, shadow as shadow_paint, slots as paint_slots, state as paint_state,
+    tracks as paint_tracks,
+};
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::scroll::drawn::{PixelHold, SnapEvent, SnapPhase};
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::scroll::mode::ScrollMode;
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::scroll::{
+    bottom as scroll_bottom, edge as scroll_edge, fling as scroll_fling, mode as scroll_mode,
+    nudge as scroll_nudge, offset as scroll_offset, requests, sticky, touch as scroll_touch,
+    trackpad as scroll_trackpad, watch as scroll_watch, wheel as scroll_wheel, x as scroll_x,
+};
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::selection::select_all;
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::selection::{caret, click as input_click, links, text_marks};
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::turn::{
+    Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, has_presented_3d,
+    has_uniform_press_scale, is_3d_culled_or_singular, open_turned_layer, presented_press_scale_xy,
+    presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn,
+    screen_clip_of,
+};
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::types::{
+    AxisScroll, GlideTo, NodeCold, RowLayout, RowMargin, ScrollState, Stack, WidthHold, XMotion,
+};
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::virtual_list::{fill as virtual_fill, row_reorder};
+#[cfg(test)]
+#[allow(unused_imports)]
+use crate::color::{Color, over, srgb_encode};
+#[cfg(test)]
+#[allow(unused_imports)]
+use crate::edit::{EditOutcome, Ime, KeyEvent};
+#[cfg(test)]
+#[allow(unused_imports)]
+use crate::el::{
+    Align, Commit, Drag, El, GrowthSpec, InputSpec, MotionSource, Phase, PointerEvent, ScrollSpec,
+    Shell, TextSpec, Tx, Visual,
+};
+#[cfg(test)]
+#[allow(unused_imports)]
+use crate::flight::{TextFlight, transformed};
+#[cfg(test)]
+#[allow(unused_imports)]
+use crate::growth::GrowTrack;
+#[cfg(test)]
+#[allow(unused_imports)]
+use crate::overlay::options::contains;
+#[cfg(test)]
+#[allow(unused_imports)]
+use crate::render::KIND_EFFECT;
+#[cfg(test)]
+#[allow(unused_imports)]
+use crate::render::{
+    Instance, KIND_DASHED, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RADIAL,
+    KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, NO_CLIP,
+};
+#[cfg(test)]
+#[allow(unused_imports)]
+use crate::shape::{LineCap, Op, Shape};
+#[cfg(test)]
+#[allow(unused_imports)]
+use crate::text::Affinity;
+#[cfg(test)]
+#[allow(unused_imports)]
+use crate::text::BrokenParagraph;
+#[cfg(test)]
+#[allow(unused_imports)]
+use crate::text::Cursor;
+#[cfg(test)]
+#[allow(unused_imports)]
+use crate::text::Deco;
+#[cfg(test)]
+#[allow(unused_imports)]
+use crate::text::{GlyphQuad, PaintedDeco, TextFlow, TextLayout, TextSystem};
+#[cfg(test)]
+#[allow(unused_imports)]
+use rune_layout::prelude::*;
+#[cfg(test)]
+#[allow(unused_imports)]
+use rune_motion::{
+    Anim, Corners, LayoutAnim, Mount, NodeId, NodeSpec, Phase as PresencePhase, Prop, PropClass,
+    Rect as MRect, Scene, Spring, Transition, prop, snap::grid,
+};
+#[cfg(test)]
+#[allow(unused_imports)]
 use std::any::Any;
-// The runtime's maps hash node ids and paths every commit; SipHash's DoS resistance buys nothing here.
-pub(crate) type HashMap<K, V> = std::collections::HashMap<K, V, rustc_hash::FxBuildHasher>;
-pub(crate) type HashSet<K> = std::collections::HashSet<K, rustc_hash::FxBuildHasher>;
+#[cfg(test)]
+#[allow(unused_imports)]
 use std::marker::PhantomData;
+#[cfg(test)]
+#[allow(unused_imports)]
 use std::rc::Rc;
+#[cfg(test)]
+#[allow(unused_imports)]
 use std::sync::Arc;
 
-use parley::Layout;
-use parley::editing::Cursor;
-use parley::layout::Affinity;
-use rune_motion::{
-    Anim, Corners, LayoutAnim, Mount, NodeId, NodeSpec, Phase as PresencePhase, Prop, PropClass, Rect as MRect, Scene,
-    Spring, Transition, prop, snap::grid,
-};
-use rune_taffy::prelude::*;
-
-use crate::color::{Color, over, srgb_encode};
-use crate::edit::{EditOutcome, Ime, KeyEvent};
-use crate::el::{Align, Drag, El, GrowthSpec, InputSpec, Phase, PointerEvent, ScrollSpec, Shell, TextSpec, Tx, Visual};
-use crate::growth::{GrowTrack, SUBSTEP};
-// Half-open, like overlays, NSPointInRect and PtInRect: a shared edge belongs to one side.
-use crate::overlay::options::contains;
-use crate::flight::{TextFlight, transformed};
-use crate::render::{Instance, KIND_DASHED, KIND_EFFECT, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RADIAL, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, NO_CLIP};
-use crate::shape::{LineCap, Op, Shape};
-use crate::text::{Deco, PaintedDeco, GlyphQuad, Ink, TextSystem, layout_height};
-use crate::tok::motion;
-use event_log::log_event;
-
-/// The states a handler call can reach: the app's (`$self.state`), or while the playground is
-/// attached, its stage's beside its own controls.
-macro_rules! states {
-    ($self:ident) => {
-        crate::runtime::playground_host::handler_states(&mut $self.state, &mut $self.playground)
-    };
-}
-
-#[inline(always)]
-pub(crate) fn handler_state<S: 'static>(state: &mut S) -> &mut dyn Any {
-    #[cfg(feature = "hot")]
-    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<crate::hot::HostState>() {
-        return (state as &mut dyn Any).downcast_mut::<crate::hot::HostState>().unwrap().value.as_mut();
-    }
-    state
-}
-
-/// Calls an app's `poll` or `on_key`. With `rune/hot` it goes through subsecond's jump table,
-/// so a patched body runs instead of the pointer captured at startup, and a panicking patch
-/// falls back to that pointer.
-macro_rules! app_call {
-    ($f:expr, $($arg:expr),* $(,)?) => {{
-        #[cfg(feature = "hot")]
-        let called = crate::hot::patched_or_original!("callback", $f, $($arg),*);
-        #[cfg(not(feature = "hot"))]
-        let called = ($f)($($arg),*);
-        called
-    }};
-}
-
-#[inline(always)]
-pub(crate) fn handler_state_ref<S: 'static>(state: &S) -> &dyn Any {
-    #[cfg(feature = "hot")]
-    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<crate::hot::HostState>() {
-        return (state as &dyn Any).downcast_ref::<crate::hot::HostState>().unwrap().value.as_ref();
-    }
-    state
-}
-
-#[cfg(debug_assertions)]
-#[path = "runtime/commit/layout_diagnostics.rs"]
-mod layout_diagnostics;
-#[path = "runtime/paint/blend.rs"]
-mod blend;
-#[path = "runtime/commit/watch.rs"]
-mod commit_watch;
-#[path = "runtime/commit/why.rs"]
-mod commit_why;
-#[path = "runtime/interaction.rs"]
-mod interaction_timing;
-#[path = "runtime/drag_out_host.rs"]
-mod drag_out_host;
-#[path = "runtime/paint/exit_mask.rs"]
-mod exit_mask;
-#[path = "runtime/font_families.rs"]
-mod font_families;
-#[path = "runtime/key_index.rs"]
-mod key_index;
-#[path = "runtime/system_settings.rs"]
-mod system_settings;
-#[path = "runtime/commit/prune.rs"]
-mod prune;
-pub(crate) use blend::{apron_key, glyph, icon_inst, premul};
-
-#[path = "runtime/input/focus.rs"]
-mod focus;
-#[path = "runtime/input/physical.rs"]
-mod physical_dispatch;
-#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
-pub(crate) use physical_dispatch::Unhandled;
-#[path = "runtime/input/modifier_keys.rs"]
-mod modifier_keys;
-#[path = "runtime/input/popup.rs"]
-mod popup_dispatch;
-#[path = "runtime/input/file_dialog.rs"]
-mod file_dialog_dispatch;
-#[path = "runtime/input/drop.rs"]
-mod drop_dispatch;
-#[path = "runtime/playground.rs"]
-mod playground_host;
-#[path = "runtime/scroll/bottom.rs"]
-mod scroll_bottom;
-#[path = "runtime/selection/caret.rs"]
-mod caret;
-#[path = "runtime/event_log.rs"]
-pub(crate) mod event_log;
-#[path = "runtime/layout_read.rs"]
-pub(crate) mod layout_read;
-#[path = "runtime/selection/links.rs"]
-mod links;
-#[path = "runtime/selection/selectable.rs"]
-pub(crate) mod selectable;
-#[path = "runtime/selection/click.rs"]
-mod input_click;
-#[path = "runtime/input/help.rs"]
-mod help;
-#[path = "runtime/scroll/edge.rs"]
-mod scroll_edge;
-#[path = "runtime/scroll/x.rs"]
-mod scroll_x;
-#[path = "runtime/scroll/offset.rs"]
-mod scroll_offset;
-#[path = "runtime/scroll/reveal.rs"]
-mod reveal;
-#[path = "runtime/scroll/anchor.rs"]
-mod scroll_anchor;
-#[path = "runtime/scroll/sticky.rs"]
-mod sticky;
-#[path = "runtime/anchor.rs"]
-mod anchor;
-pub(crate) use anchor::anchor_position;
-use anchor::{anchor_index, step_up};
-#[path = "runtime/motion/motion_elements.rs"]
-mod motion_elements;
-pub use motion_elements::MotionElement;
-#[path = "runtime/motion/live_latch.rs"]
-mod live_latch;
-#[path = "runtime/motion/loop_clock.rs"]
-mod loop_clock;
-#[path = "runtime/motion/rewind.rs"]
-mod rewind_record;
-#[path = "runtime/scroll/watch.rs"]
-mod scroll_watch;
-#[doc(hidden)]
-pub use scroll_watch::scroll_watch_state;
-#[path = "runtime/input/gesture.rs"]
-mod gesture_dispatch;
-#[path = "runtime/input/touch.rs"]
-mod touch_input;
-pub use touch_input::TouchPhase;
-#[path = "runtime/scroll/touch.rs"]
-mod scroll_touch;
-#[path = "runtime/motion/flights.rs"]
-mod flights;
-#[path = "runtime/paint/text_flights.rs"]
-mod text_flights;
-#[path = "runtime/input/hover.rs"]
-mod hover;
-#[path = "runtime/motion/timer_wake.rs"]
-mod timer_wake;
-#[path = "runtime/motion/idle_meter.rs"]
-mod idle_meter;
-#[cfg(feature = "hot")]
-#[path = "runtime/hot_state.rs"]
-mod hot_state;
-#[path = "runtime/motion/props.rs"]
-mod props;
-#[path = "runtime/input/secondary.rs"]
-mod secondary;
-#[path = "runtime/input/app_ime.rs"]
-mod app_ime;
-#[path = "runtime/input/press_clicks.rs"]
-mod press_clicks;
-#[path = "runtime/input/press_repeat.rs"]
-mod press_repeat;
-#[path = "runtime/input/titlebar.rs"]
-mod titlebar;
-#[path = "runtime/window_requests.rs"]
-mod window_requests;
-#[path = "runtime/paint/tracks.rs"]
-mod paint_tracks;
-#[path = "runtime/input/action.rs"]
-mod action;
-use action::*;
-#[path = "runtime/paint/bands.rs"]
-mod bands;
-#[path = "runtime/paint/slots.rs"]
-mod paint_slots;
-#[path = "runtime/paint/pixel_snap.rs"]
-mod pixel_snap;
-#[path = "runtime/paint/soft_edges.rs"]
-mod soft_edges;
-use soft_edges::{in_fade, inherit_fade};
-#[path = "runtime/paint/shadow.rs"]
-mod shadow_paint;
-#[path = "runtime/paint/shape.rs"]
-mod shape_paint;
-use shape_paint::push_shape;
-use props::*;
-pub(crate) use scroll_x::{SHIFT_TURNS_WHEEL, wheel_delta};
-pub(crate) use scroll_offset::ScrollRequest;
-pub(crate) use reveal::ScrollReveal;
-pub use selectable::{SelectedText, SelectionChange, TextSelection};
 #[cfg(test)]
-#[path = "runtime/timer_wake_tests.rs"]
-mod timer_wake_tests;
-#[cfg(test)]
-#[path = "runtime/truncate_tests.rs"]
-mod truncate_tests;
-#[cfg(test)]
-#[path = "runtime/truncate_fade_tests.rs"]
-mod truncate_fade_tests;
-#[cfg(test)]
-#[path = "runtime/line_clamp_tests.rs"]
-mod line_clamp_tests;
-#[cfg(test)]
-#[path = "runtime/aspect_fit_tests.rs"]
-mod aspect_fit_tests;
-#[cfg(test)]
-#[path = "runtime/anchor_fit_tests.rs"]
 mod anchor_fit_tests;
 #[cfg(test)]
-#[path = "drop_tests.rs"]
+mod anchored_grow_tests;
+#[cfg(test)]
+mod any_handlers_tests;
+#[cfg(test)]
+mod aspect_fit_tests;
+#[cfg(test)]
+mod aspect_ratio_tests;
+#[cfg(test)]
+mod clip_x_tests;
+#[cfg(test)]
+mod data_tests;
+#[cfg(test)]
+mod drop_feedback_tests;
+#[cfg(test)]
+mod drop_handles_tests;
+#[cfg(test)]
 mod drop_tests;
 #[cfg(test)]
-#[path = "runtime/on_key_tests.rs"]
-mod on_key_tests;
+mod drop_text_tests;
 #[cfg(test)]
-#[path = "live_only_tests.rs"]
+mod elements_tests;
+#[cfg(test)]
+mod grid_tests;
+#[cfg(test)]
+mod grid_tracks_tests;
+#[cfg(test)]
+mod hidden_wake_tests;
+#[cfg(test)]
+mod key_capture_tests;
+#[cfg(test)]
+mod languages_tests;
+#[cfg(test)]
+mod layout_seed_tests;
+#[cfg(test)]
+mod line_clamp_tests;
+#[cfg(test)]
+mod live_check_tests;
+#[cfg(test)]
 mod live_only_tests;
 #[cfg(test)]
-#[path = "runtime/live_check_tests.rs"]
-mod live_check_tests;
-#[path = "runtime/selection/select_all.rs"]
-mod select_all;
+mod on_key_tests;
 #[cfg(test)]
-#[path = "runtime/select_all_tests.rs"]
-mod select_all_tests;
-#[cfg(test)]
-#[path = "runtime/selection_api_tests.rs"]
-mod selection_api_tests;
-#[cfg(test)]
-#[path = "runtime/anchored_grow_tests.rs"]
-mod anchored_grow_tests;
+mod panic_recovery_tests;
 #[cfg(test)]
 mod pixel_snap_tests;
 #[cfg(test)]
-mod size_tests;
-
-#[cfg(any(test, target_arch = "wasm32"))]
-#[path = "runtime/web/runtime.rs"]
-pub(crate) mod web_runtime;
-#[path = "runtime/web/a11y.rs"]
-pub(crate) mod web_a11y;
-
-#[path = "runtime/commit/text_layout.rs"]
-mod text_layout;
-use text_layout::*;
-#[path = "runtime/commit/flatten.rs"]
-mod flatten;
-use flatten::*;
-#[path = "runtime/commit/memo_reuse.rs"]
-pub(crate) mod memo_reuse;
-#[path = "runtime/commit/measure.rs"]
-mod measure;
-#[path = "runtime/commit/apply.rs"]
-mod apply;
-#[path = "runtime/commit/apply_scratch.rs"]
-mod apply_scratch;
-#[path = "runtime/commit/relayout.rs"]
-mod relayout;
-#[path = "runtime/virtual/window.rs"]
-mod virtual_window;
-#[path = "runtime/motion/unseen_presence.rs"]
-mod unseen_presence;
-#[path = "runtime/virtual/row_reorder.rs"]
-mod row_reorder;
-#[path = "runtime/motion/growth_rows.rs"]
-mod growth_rows;
-#[path = "runtime/motion/fold_hold.rs"]
-mod fold_hold;
-#[path = "runtime/motion/content_slide.rs"]
-mod content_slide;
-mod elements;
-#[path = "a11y/tree.rs"]
-pub(crate) mod a11y_tree;
-#[path = "a11y/node.rs"]
-mod a11y_node;
-#[path = "a11y/text.rs"]
-mod a11y_text;
-#[path = "a11y/actions.rs"]
-mod a11y_actions;
-use a11y_actions::A11yAct;
+mod poll_after_handlers_tests;
 #[cfg(test)]
-#[path = "a11y/tests.rs"]
-mod a11y_tests;
-#[path = "runtime/paint_probe.rs"]
-mod paint_probe;
-pub use elements::{ElementInfo, Pick, Picked, Pose};
-#[path = "runtime/paint/cache_layer.rs"]
-mod cache_layer;
-use cache_layer::{ActiveCache, NodeCache};
-#[path = "runtime/paint/helpers.rs"]
-mod paint_helpers;
-use paint_helpers::*;
-#[path = "runtime/paint/content.rs"]
-mod paint_content;
-#[path = "runtime/input/hit.rs"]
-mod hit;
-#[path = "runtime/paint/build.rs"]
-mod build;
-#[path = "runtime/input/keys.rs"]
-mod keys;
-#[path = "runtime/input/pointer.rs"]
-mod pointer;
-use pointer::CLICK_SLOP;
-#[path = "runtime/motion/live_check.rs"]
-mod live_check;
-pub(crate) use live_check::fold_live;
-mod frame;
-mod cx;
-pub use cx::{Cx, Env, Waker, commit_generation};
-pub(crate) use cx::caret_of;
-use cx::COMMITS;
-mod turn;
-pub(crate) use turn::intersect;
-use turn::{Turn, compose_turn, open_turned_layer, screen_clip_of};
-mod types;
-pub use types::{FrameStats, TitlebarAction};
-pub(crate) use commit_why::CommitWhy;
-#[cfg(debug_assertions)]
-pub(crate) use layout_read::window_read_key;
-pub(crate) use types::{AnimSource, Node};
-use types::{AxisScroll, Inh, NodeCold, RevealState, RowLayout, ScaleMotion, ScrollState, Stack};
-#[path = "runtime/motion/tracks.rs"]
-mod tracks;
-use tracks::{SCROLL_DECAY, mark_ancestors, scroll_offsets, word_starts};
-mod commit;
-use commit::{Measured, Measurement, unwrapped_width};
-
-pub struct Runtime<S: 'static> {
-    pub state: S,
-    pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
-    /// `App::on_ime` and the composition it has open.
-    pub(crate) app_ime: app_ime::AppIme<S>,
-    view: fn(&S, &mut Cx<S>) -> El,
-    /// `App::playground`, when this run shows it.
-    pub(crate) playground: Option<Box<crate::playground::Live<S>>>,
-    #[cfg(feature = "hot")]
-    pub(crate) hot: Option<crate::hot::Session>,
-    pub text: TextSystem,
-    /// RGBA images elements show (`El::pixels`), uploaded by the renderer.
-    pub images: crate::pixels::ImageAtlas,
-    pub scene: Scene,
-    pub env: Env,
-    /// Viewport in points.
-    pub viewport: (f32, f32),
-    /// Transparent native surfaces/headless exports clear to transparent black.
-    pub transparent: bool,
-    /// Opt-in gamma-space (sRGB) blending for translucent fills, shadows and blurs.
-    pub(crate) srgb_blend: bool,
-    pub(crate) native_overlay: bool,
-    /// The window or overlay surface's frame counts, published by its host.
-    pub(crate) surface_stats: Option<std::sync::Arc<std::sync::Mutex<crate::SurfaceStats>>>,
-    /// `App::dev_stats`.
-    pub(crate) app_stats: Option<fn() -> String>,
-    /// Animation time (seconds, scaled by the time scale).
-    pub t: f64,
-    pub reduced_motion: bool,
-    system_reduced_motion: bool,
-    titlebar_inset: f32,
-    system_accent: crate::SystemAccent,
-    scroll_bars: system_settings::ScrollBarHost,
-    pub time_scale: f32,
-    /// Called at the start of every frame with the clock; return true when state changed (new data).
-    pub poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
-    /// Seconds since the first frame, unscaled (virtual when headless).
-    pub clock: f64,
-    wake_deadlines: Vec<f64>,
-    timer_wake: timer_wake::TimerWake,
-    idle_meter: crate::tooling::perf_warn::IdleMeter,
-    watch: crate::tooling::perf_warn::Watch,
-    /// Windowed runs read the clock from the wall instead of summing frame steps.
-    pub wall_start: Option<crate::time::Instant>,
-    /// Called for keys unhandled by the focused control; return true to consume it.
-    pub on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
-    pub(crate) nodes: Vec<Node>,
-    /// The last commit's node buffer, emptied, for the next flatten to fill: an app of a few
-    /// thousand elements otherwise maps and faults in megabytes every commit.
-    spare_nodes: Vec<Node>,
-    apply_scratch: apply_scratch::ApplyScratch,
-    layout: LayoutEngine,
-    node_index: HashMap<NodeId, usize>,
-    path_ids: HashMap<String, NodeId>,
-    pub(crate) memo: crate::memo::MemoCache,
-    next_id: u64,
-    commits: u64,
-    dirty: bool,
-    relayout: bool,
-    /// Every viewport change since the last commit came from the window's own resize
-    /// animation (`step_viewport`), not the user or the system.
-    viewport_stepped: bool,
-    settle: bool,
-    queue: ActionQueue,
-    pointer: Option<(f32, f32)>,
-    capture: Option<(String, Drag)>,
-    /// The button holding `capture` (`El::pointer_buttons`).
-    capture_button: crate::PointerButton,
-    secondary_capture: Option<String>,
-    capture_inside: bool,
-    /// The pointer left while a press held it; the leave lands on release.
-    left_in_capture: bool,
-    drag_data: f32,
-    pub instances: Vec<Instance>,
-    /// Per instance, the `El::mark` of its nearest marked node (0 for none). Filled only while
-    /// `track_marks` is set (a compositor is attached).
-    pub marks: Vec<u32>,
-    pub track_marks: bool,
-    pub surfaces: Vec<crate::native_surface::SurfaceDraw>,
-    /// `El::system_material` elements built this frame, in paint order.
-    pub(crate) materials: Vec<crate::system_material::MaterialDraw>,
-    /// The shell shows native views for the first `MAX_NATIVE_MATERIALS` of `materials`; their
-    /// elements skip their fill and cut their shadows out of their interior.
-    pub(crate) native_materials: bool,
-    hits: Vec<(NodeId, [f32; 4])>,
-    overlay_hits: Vec<[f32; 4]>,
-    glyph_scratch: Vec<GlyphQuad>,
-    deco_scratch: Vec<PaintedDeco>,
-    inh_scratch: Vec<Inh>,
-    /// `motion_elements`' per-node scratch, kept so a frame doesn't allocate.
-    motion_scratch: std::cell::RefCell<Vec<(u32, u16, bool)>>,
-    /// The composed turns `Inh::turn` points into, rebuilt each paint.
-    turn_scratch: Vec<Turn>,
-    /// For nodes inside a turned layer: `(unturned_rect_pt, unturned_clip_px)`. Empty unless a
-    /// node turns.
-    unturned_drawn: Vec<([f32; 4], [f32; 4])>,
-    /// Only nonempty when retained exit nodes or matched flights make storage order differ
-    /// from paint order.
-    layer_paint_order: Vec<usize>,
-    /// The last commit's `El::matched` ids, one present element each (the last in tree order).
-    matched: Vec<(Rc<str>, NodeId)>,
-    /// Elements flying from a matched one, with their scene target. They paint last.
-    flying: Vec<(NodeId, MRect)>,
-    /// `Tx::launch` flights, waiting for their commit or in the air.
-    launches: flights::Launches,
-    pixel_snap: pixel_snap::Glides,
-    /// `inh_scratch` and `row_dy` index `nodes`: no commit since the last build.
-    built: bool,
-    /// The node ids the last build indexed its scratch by.
-    built_ids: Vec<NodeId>,
-    #[cfg(debug_assertions)]
-    matched_warned: HashSet<Rc<str>>,
-    layer_scratch: Vec<(usize, usize, usize)>,
-    /// Sideways scroll of focused single-line fields, in points, keyed by node path.
-    input_scroll: HashMap<String, f32>,
-    dissolve_scratch: Vec<bool>,
-    exit_mask: exit_mask::ExitMask,
-    key_index: key_index::KeyIndex,
-    has_dissolve: bool,
-    cache_live_scratch: Vec<bool>,
-    cache_check_scratch: Vec<bool>,
-    cache_paint_scratch: Vec<u64>,
-    cache_inside_scratch: Vec<bool>,
-    node_caches: HashMap<NodeId, NodeCache>,
-    has_cache: bool,
-    commit_gen: u64,
-    last_dt: f64,
-    /// Some picture sizes a side from its image's ratio (`pixel_aspect`).
-    has_pixel_aspect: bool,
-    has_drawn_layout: bool,
-    has_key_up: bool,
-    /// Some element is `El::sticky_top` or `El::sticky_bottom` (see `runtime/scroll/sticky.rs`).
-    has_sticky: bool,
-    /// Each node's sticky shift this frame (points), while `has_sticky`.
-    stuck: Vec<f32>,
-    /// Per node, what its children stick within: the nearest vertical viewport's top and
-    /// bottom, then the node's own content box top and bottom (unscaled points), while
-    /// `has_sticky`.
-    sticky_frame: Vec<[f32; 8]>,
-    /// `Tx::keep_on_screen` across the commit underway.
-    keeps: Vec<sticky::Keep>,
-    /// `Tx::scroll_into_view` requests that follow their target while growth/layout springs run.
-    scroll_reveals: Vec<sticky::Reveal>,
-    /// Some element is `El::raise`d: paint order isn't tree order.
-    has_raise: bool,
-    /// The focus where the held non-IME key(s) went down, so a release after focus moves
-    /// still reaches that element first.
-    key_focus: Option<String>,
-    keys_held: u32,
-    ime_keys_down: u32,
-    ime_eat_key_up: bool,
-    /// Pictures whose image changed shape since the last commit, which lays them out at once.
-    aspect_snap: Vec<NodeId>,
-    /// Drawn rect per node (points, root space), for tools and hit tests.
-    drawn: Vec<[f32; 4]>,
-    /// The scale each node's text drew at (its own and its ancestors'), for text hit tests.
-    drawn_scale: Vec<f32>,
-    /// Per node: it drew inside its clip and the window in the last build.
-    seen: Vec<bool>,
-    scrolls: HashMap<NodeId, ScrollState>,
-    /// The axis the current wheel or trackpad gesture scrolls (`runtime/scroll/x.rs`).
-    wheel_lock: scroll_x::WheelLock,
-    /// The finger that is down and the viewport a touch holds (`runtime/input/touch.rs`).
-    touch: touch_input::Touch,
-    grows: HashMap<NodeId, GrowTrack>,
-    stacks: HashMap<NodeId, Stack>,
-    pub(crate) virtuals: HashMap<String, crate::el::virtual_list::VirtualList>,
-    /// The recorder `Tx::record_rewind` attached (`runtime/motion/rewind.rs`).
-    rewind: Option<crate::rewind::Rewind>,
-    /// The memo pass the current commit's first view build was. Memos none of its builds used
-    /// go once it applies.
-    memo_since: u64,
-    /// Frames in a row an index-built list has asked for to fill its overscan.
-    virtual_fill: u32,
-    /// True when the commit in flight is for scroll/layout only (`self.state` wasn't mutated).
-    state_unchanged: bool,
-    reuse: relayout::Reuse,
-    pub(crate) virtual_culled: HashSet<String>,
-    /// Fresh view accessors for focused text fields omitted by virtualization.
-    virtual_inputs: HashMap<String, Box<InputSpec>>,
-    reveals: HashMap<NodeId, RevealState>,
-    /// When the newest streamed word of any text starts fading: the next text's words follow it.
-    reveal_chain: f64,
-    flights: Vec<TextFlight>,
-    /// Per node index this frame: presented row top dy, row height override, and bottom feather mask.
-    row_dy: Vec<f32>,
-    row_h: Vec<f32>,
-    row_mask: Vec<f32>,
-    /// Growth rows whose contents draw lifted this frame (`GrowTrack::hide_above`): index, points.
-    row_lifts: Vec<(usize, f32)>,
-    /// The header each lifted fold shuts under, by the fold's id, which draws where it's laid out.
-    fold_headers: HashMap<NodeId, String>,
-    grow_acc: f32,
-    caught_up: f32,
-    slack_dt: f32,
-    focused: Option<String>,
-    keyboard_focus: bool,
-    /// The pointer focused a `focus_highlight` row, so its highlight shows without a key.
-    hover_focus: bool,
-    /// Type-select's typed prefix and when its last key arrived (`now_clock`).
-    typeahead: (String, f64),
-    /// The activation key (Enter, Escape, Space) held down and the focus it was first pressed
-    /// on. Its repeats are dropped once focus has moved, so a held key that closed something
-    /// can't act again on whatever took focus next.
-    held: Option<physical_dispatch::HeldKey>,
-    /// Modifier keys down, for `Key::Modifier` (off unless the app opts in).
-    modifier_keys: modifier_keys::ModifierKeys,
-    /// Tab visits every control; off, only text fields and lists (macOS Full Keyboard
-    /// Access off). Native hosts sample the system setting; headless runtimes default on.
-    full_keyboard_access: bool,
-    /// `App::tab_visits_controls`: Tab visits every control whatever `full_keyboard_access` says.
-    tab_visits_controls: bool,
-    modal_stack: Vec<(String, Option<String>)>,
-    /// Focus when the running commit began, before a new view's focus request applied: what a
-    /// modal that opens in this commit returns focus to.
-    focus_before_commit: Option<String>,
-    /// Focus before the current gesture/commit blurred it, so a scrim press that blurs on
-    /// pointer-down and closes its overlay on pointer-up still honours `focus_return`.
-    last_focused: Option<String>,
-    /// Focused text fields that unmounted without being blurred: while another field holds focus,
-    /// remounting one with its old `focused = true` flag does not steal focus back.
-    unmounted_focused: Vec<std::sync::Weak<crate::edit::History>>,
-    modal_index: Option<usize>,
-    modal_members: Vec<bool>,
-    loops: HashMap<NodeId, rune_motion::LoopTrack>,
-    loop_clock: loop_clock::LoopClock,
-    loops_active: bool,
-    /// `El::scale` per node that has one or had one: (factor, animation time it last changed,
-    /// whether it has ever changed). See [`ScaleMotion`].
-    static_scales: HashMap<NodeId, (f32, f64, bool)>,
-    /// A changed `El::scale` hasn't held still long enough for its text to rasterize.
-    static_scale_settling: bool,
-    /// Some node ran on a scaled clock (`El::time_scale`) at the last commit.
-    time_scaled: bool,
-    /// Shared host deadline: unscaled wake time and corresponding animation time.
-    loop_wake: Option<(f64, f64)>,
-    surface_visible: bool,
-    hovered: Option<String>,
-    /// Elements with `on_hover_change` that the pointer is inside.
-    hover_within: Vec<String>,
-    /// `on_hover_change` handlers of elements that left the tree, owed their queued leave.
-    hover_gone: Vec<(String, crate::el::WindowFocusFn)>,
-    /// Elements with `hover_delays` whose `on_hover_change` last heard `true`.
-    hover_shown: Vec<String>,
-    /// Delayed hover changes waiting out their delay: path, inside, due on the clock.
-    hover_pending: Vec<(String, bool, f64)>,
-    /// A press or blur stopped the waits to report an enter; the pointer's next move restarts them.
-    hover_paused: bool,
-    /// Hover waiting out layout motion under a still pointer.
-    hover_hold: hover::HoverHold,
-    /// Files dragged over the window from another app (`drop_dispatch`).
-    file_drag: drop_dispatch::FileDrag,
-    pub ime_area: Option<[f32; 4]>,
-    /// The focused field's caret (path, window rect) the next view sees through `Cx::caret`.
-    caret: Option<(String, [f32; 4])>,
-    /// The last view read the caret, so it re-runs when the caret moves.
-    caret_watch: bool,
-    /// Keys the last view read with `Cx::layout` or `Cx::layout_size`, and what each resolved to.
-    layout_seen: layout_read::LayoutSeen,
-    /// Rect last sent to each element's `El::on_layout`.
-    layout_fired: HashMap<NodeId, [f32; 4]>,
-    /// Rect last sent to each element's `El::on_screen_layout`.
-    screen_fired: HashMap<NodeId, [f32; 4]>,
-    /// (Drawn rect, laid-out rect) last sent to each element's `El::on_drawn_layout`.
-    drawn_fired: HashMap<NodeId, ([f32; 4], [f32; 4])>,
-    /// The window's content top-left in global screen points, as its host last saw it.
-    window_origin: (f32, f32),
-    /// Commits in a row caused only by layout feedback (see `layout_read`).
-    layout_echoes: u32,
-    /// An edit ran this frame: keep the caret in its scroll viewport after the commit.
-    caret_follow: bool,
-    links: links::LinkState,
-    /// The selection in `El::selectable` text.
-    text_sel: selectable::Held,
-    /// `Tx::text_selection`'s snapshot, kept while neither a commit nor the selection changed.
-    sel_snapshot: std::cell::RefCell<Option<selectable::Snapshot>>,
-    /// What each `El::on_selection_change` element (by path) last heard.
-    sel_heard: selectable::Heard,
-    /// Multi-click and drag selection state for `text_input`.
-    input_click: input_click::InputClick,
-    /// Modifier keys held now, as the window last reported them (`Tx::mods`).
-    held_mods: crate::Mods,
-    /// `El::help` tooltips.
-    help: help::HelpState,
-    /// The shell cancels native composition before enabling the new text focus.
-    pub(crate) ime_reset: bool,
-    /// Text the focused field asked to copy (the shell writes it to the clipboard).
-    pub copy_request: Option<crate::ClipboardWrite>,
-    // Outer None: no read; inner None: app-level paste rather than a focused editor.
-    pub(crate) paste_request: Option<Option<String>>,
-    /// `Tx::read_clipboard` reads for the shell to start, by id.
-    pub(crate) read_requests: Vec<u64>,
-    /// Their callbacks, until the clipboard answers.
-    clipboard_reads: Vec<(u64, crate::el::ReadFn)>,
-    /// The plain text and pill ranges of this runtime's last copy that held pills, for web
-    /// clipboard pastes where the OS worker does not own the pasteboard.
-    pill_copy: Option<(zeroize::Zeroizing<String>, Vec<(std::ops::Range<usize>, String)>)>,
-    next_clipboard_read: u64,
-    pub(crate) clear_secret_request: bool,
-    /// `Runtime::use_clipboard`: a test clipboard that replaces the OS one.
-    pub(crate) clipboard: Option<crate::clipboard::MemoryClipboard>,
-    /// A handler or `update` asked to close the window or quit (the shell takes it).
-    pub shell_request: Option<Shell>,
-    /// A handler or `update` asked to minimize the window (`Tx::minimize`); the shell takes it.
-    pub(crate) minimize_request: bool,
-    /// Links handlers asked to open that this runtime left unopened (`Runtime::take_url_requests`).
-    pub(crate) url_requests: Vec<String>,
-    /// True when attached to a live window, overlay or web canvas, not a headless or scripted run.
-    pub(crate) open_urls_natively: bool,
-    /// Pop-up menus asked for (`Tx::popup_menu`) and not yet answered, oldest first.
-    pub(crate) popups: std::collections::VecDeque<crate::popup_menu::Request>,
-    /// The first of `popups` is showing.
-    pub(crate) popup_open: bool,
-    /// The file dialog asked for (`Tx::open_file`, `Tx::save_file`) and not yet answered.
-    pub(crate) file_dialog: Option<crate::file_dialog::Pending>,
-    /// File dialog callbacks, by id, until their answer runs.
-    file_dialog_answers: Vec<(u64, crate::file_dialog::AnswerFn)>,
-    next_file_dialog: u64,
-    /// A frame change for the window (`Tx::resize_window`), with its spring resolved.
-    pub(crate) window_frame: Option<crate::window::frame::FrameRequest>,
-    /// The window's title (`Tx::set_title`), from `AppSpec`'s.
-    pub(crate) window_title: window_requests::Title,
-    /// The window's height follows the root's natural height (`App::fit_content_height`).
-    pub(crate) fit_height: bool,
-    /// The content height last asked of the window.
-    fit_asked: Option<f32>,
-    /// A fitting window at rest asked to move: this frame shows the commit's motion at its
-    /// start, as the window can't move until the next frame.
-    fit_hold: bool,
-    /// The last frame held its motion for the window (`fit_hold`). The host reads it.
-    pub(crate) fit_held: bool,
-    /// The host's window frame isn't moving or about to: set by the host before each frame.
-    pub(crate) window_resting: bool,
-    /// What `update` asked of the next commit.
-    pending: Tx,
-    pub animating: bool,
-    /// Why the last frame was animating, as [`AnimSource`] bits, for traces.
-    pub(crate) anim_sources: u16,
-    /// Why this frame committed, as [`commit_why::CommitWhy`] bits, until the frame log takes them.
-    pub(crate) commit_why: u16,
-    /// Each node's place in the paint order, kept by the frame build while `Some` (the motion
-    /// gate's `z-order`).
-    pub(crate) paint_rank: Option<Vec<u32>>,
-    /// While `paint_rank` is kept: this frame's icons drawn through their transparent one-texel
-    /// apron (`icon_inst` off the pixel grid), by atlas place (`apron_key`), for the gate's raster.
-    pub(crate) icon_aprons: Vec<[u32; 3]>,
-    /// This frame's commit landed every track (`Tx::settle`): a deliberate cut.
-    pub settled: bool,
-    /// Input markers for traces and headless tests, at most `event_log::CAP` of them unread.
-    pub events: Vec<String>,
-    /// Record `events` without a trace: headless runs. Live hosts turn it off.
-    pub(crate) record_events: bool,
-    /// Tooling opts in before any callbacks. Absent in ordinary app runs.
-    pub(crate) trace_channels: Option<HashMap<&'static str, (&'static str, f32)>>,
-    /// Counters for perf gates.
-    pub stats: FrameStats,
-    live_wake: Arc<crate::live::Wake>,
-    live_clock: Arc<()>,
-    window_focused: Option<bool>,
-    /// `keys_lost` queued its `FocusLost` since the window last had focus.
-    keys_lost: bool,
-    live_subscriptions: Vec<Arc<crate::live::Subscription>>,
-    live_dirty: bool,
-    /// Events whose handler said `Tx::live_only`, and so didn't commit.
-    live_only_skips: u64,
-    /// The clock at the last commit.
-    last_commit_clock: f64,
-    /// Debug builds check `Tx::live_only` events (`skip_view`).
-    #[cfg(debug_assertions)]
-    live_only_check: bool,
-    /// The live-only event this frame's commit checks: its handler, and what the view had built.
-    #[cfg(debug_assertions)]
-    live_check: Option<(String, live_check::ViewPrint)>,
-    /// Live-only events checked (and so committed) so far.
-    #[cfg(debug_assertions)]
-    live_checks: u64,
-    /// Stale-view warnings printed for `Tx::live_only` handlers, each once.
-    #[cfg(debug_assertions)]
-    pub(crate) live_only_warnings: Vec<String>,
-    /// When the frame being built will present; videos pull the picture for it.
-    pub(crate) frame_target: Option<crate::time::Instant>,
-    /// A drawn video is playing or seeking: keep drawing frames.
-    videos_active: bool,
-    /// Drawn videos' state generations; a change re-runs the view.
-    video_signature: u64,
-    /// Opt-in tooling checks. None keeps release commits free of key traversal/allocation.
-    pub(crate) key_warnings: Option<Vec<String>>,
-    /// Seconds until the next frame while only [`Cycle`](crate::el::Cycle)s move on screen
-    /// (the shell sleeps until then instead of drawing every display frame).
-    pub ambient: Option<f32>,
-    /// Where (window points) the current press started.
-    press_at: (f32, f32),
-    /// The first of a possible double press: the element, its down time and point.
-    last_press: Option<(String, f64, f32, f32)>,
-    /// The press now held is the second of a double press.
-    double_armed: bool,
-    /// The presses counted into `Drag::clicks`.
-    press_clicks: press_clicks::PressClicks,
-    /// The held press's drag repeat (`Tx::drag_repeat_after`).
-    press_repeat: press_repeat::PressRepeat,
-    press_down_t: f64,
-    /// The held press has travelled past the click slop: it isn't a click of a double press.
-    press_moved: bool,
-    /// A scroll under the held press cancelled it ([`Runtime::scroll_cancels_press`]).
-    press_cancelled: bool,
-    titlebar: titlebar::Titlebar,
-    /// Two presses closer than this (seconds) are a double press: the system setting on macOS
-    /// and Windows, 0.5 elsewhere and headless.
-    pub double_click_interval: f64,
-    /// How long (seconds) the pointer rests on an `El::help` element before its tooltip shows:
-    /// the system's hover time on Windows, 0.5 elsewhere and headless. macOS windows use
-    /// AppKit's own tooltips.
-    pub help_delay: f64,
-    /// The host starts OS drags, so `drag_out` elements start one (headless tools act as one).
-    os_drag: bool,
-    /// The held press is on a `drag_out` element that hasn't crossed the threshold yet.
-    drag_out_armed: bool,
-    /// The armed element's drag threshold (points).
-    drag_out_threshold: f32,
-    drag_out_request: Option<crate::drag_out::DragOutStart>,
-    /// How OS drags ended, filled by the host's session callbacks between frames.
-    drag_ends: crate::drag_out::DragEnds,
-    /// Drag-outs whose `on_drag_start` ran and whose `on_drag_end` hasn't yet.
-    drags_open: usize,
-    /// The accessibility tree, while an assistive client listens (`a11y/tree.rs`).
-    a11y: Option<Box<a11y_tree::A11yTree>>,
-}
-
-impl<S: 'static> Runtime<S> {
-    pub fn new(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env) -> Self {
-        Self::with_text(state, view, viewport, env, TextSystem::default())
+mod prefix_layout_tests;
+#[cfg(test)]
+#[cfg(feature = "media")]
+mod recorder_tests;
+#[cfg(test)]
+mod select_all_tests;
+#[cfg(test)]
+mod selection_api_tests;
+#[cfg(test)]
+mod selection_enabled_tests;
+#[cfg(test)]
+mod size_tests;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod timer_wake_tests;
+#[cfg(test)]
+mod trailing_space_tests;
+#[cfg(test)]
+mod truncate_fade_tests;
+#[cfg(test)]
+mod truncate_tests;
+#[cfg(test)]
+#[cfg(feature = "media")]
+mod video_tests;
+#[cfg(test)]
+mod virtual_store_tests;
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod anchor {
+    #[allow(unused_imports)]
+    use super::key_index::KeyIndex;
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    use crate::el::{Anchor, Side};
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::anchor::*;
+    #[path = "anchor_boundary_tests.rs"]
+    mod boundary_tests;
+    #[path = "anchor_index_tests.rs"]
+    mod index_tests;
+    #[path = "anchor_order_tests.rs"]
+    mod order_tests;
+    #[path = "anchor_placement_tests.rs"]
+    mod placement_tests;
+    #[path = "anchor_rect_tests.rs"]
+    mod rect_tests;
+    #[path = "anchor_zoom_motion_tests.rs"]
+    mod zoom_motion_tests;
+    #[path = "anchor_zoom_tests.rs"]
+    mod zoom_tests;
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod fit {
+        #[allow(unused_imports)]
+        use super::{
+            Anchor, CompactStyle, LayoutEngine, Measurement, Node, Side, anchor_bounds,
+            anchor_bounds_zoomed, anchor_index, anchor_position, boundary_index,
+            clean_viewport_bounds, inherited_zoom, length, rect_all_finite, sanitize_gap,
+            sanitize_zoom, sticky, zoomed_gap, zoomed_rect,
+        };
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::anchor::fit::*;
+        #[path = "anchor/fit_tests.rs"]
+        mod fit_tests;
     }
-
-    pub fn with_text(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
-        let mut scene = Scene::new();
-        scene.set_pixel_scale(env.scale);
-        crate::recorder::headless_reset();
-        crate::video::headless_reset();
-        Runtime {
-            state,
-            view,
-            playground: None,
-            #[cfg(feature = "hot")]
-            hot: None,
-            text,
-            images: Default::default(),
-            scene,
-            env,
-            viewport,
-            transparent: false,
-            srgb_blend: false,
-            native_overlay: false,
-            surface_stats: None,
-            app_stats: None,
-            t: 0.0,
-            reduced_motion: false,
-            system_reduced_motion: false,
-            titlebar_inset: 0.0,
-            system_accent: crate::SystemAccent::DEFAULT,
-            scroll_bars: Default::default(),
-            time_scale: 1.0,
-            poll: None,
-            clock: 0.0,
-            wake_deadlines: Vec::new(),
-            timer_wake: Default::default(),
-            idle_meter: Default::default(),
-            watch: Default::default(),
-            wall_start: None,
-            on_key: None,
-            nodes: Vec::new(),
-            spare_nodes: Vec::new(),
-            apply_scratch: Default::default(),
-            layout: LayoutEngine::new(),
-            node_index: HashMap::default(),
-            path_ids: HashMap::default(),
-            memo: Default::default(),
-            next_id: 1,
-            commits: 0,
-            dirty: true,
-            relayout: false,
-            viewport_stepped: false,
-            settle: false,
-            queue: ActionQueue::default(),
-            pointer: None,
-            capture: None,
-            capture_button: crate::PointerButton::Primary,
-            secondary_capture: None,
-            capture_inside: false,
-            left_in_capture: false,
-            drag_data: 0.0,
-            instances: Vec::new(),
-            marks: Vec::new(),
-            track_marks: false,
-            surfaces: Vec::new(),
-            materials: Vec::new(),
-            native_materials: false,
-            hits: Vec::new(),
-            overlay_hits: Vec::new(),
-            glyph_scratch: Vec::new(),
-            deco_scratch: Vec::new(),
-            inh_scratch: Vec::new(),
-            motion_scratch: Default::default(),
-            turn_scratch: Vec::new(),
-            unturned_drawn: Vec::new(),
-            layer_paint_order: Vec::new(),
-            matched: Vec::new(),
-            flying: Vec::new(),
-            built: false,
-            built_ids: Vec::new(),
-            #[cfg(debug_assertions)]
-            matched_warned: HashSet::default(),
-            layer_scratch: Vec::new(),
-            input_scroll: HashMap::default(),
-            dissolve_scratch: Vec::new(),
-            exit_mask: Default::default(),
-            key_index: Default::default(),
-            has_dissolve: false,
-            cache_live_scratch: Vec::new(),
-            cache_check_scratch: Vec::new(),
-            cache_paint_scratch: Vec::new(),
-            cache_inside_scratch: Vec::new(),
-            node_caches: HashMap::default(),
-            has_cache: false,
-            commit_gen: 0,
-            last_dt: 0.0,
-            has_pixel_aspect: false,
-            has_drawn_layout: false,
-            has_key_up: false,
-            has_sticky: false,
-            stuck: Vec::new(),
-            sticky_frame: Vec::new(),
-            keeps: Vec::new(),
-            scroll_reveals: Vec::new(),
-            has_raise: false,
-            key_focus: None,
-            keys_held: 0,
-            ime_keys_down: 0,
-            ime_eat_key_up: false,
-            aspect_snap: Vec::new(),
-            drawn: Vec::new(),
-            drawn_scale: Vec::new(),
-            seen: Vec::new(),
-            scrolls: HashMap::default(),
-            wheel_lock: Default::default(),
-            touch: Default::default(),
-            grows: HashMap::default(),
-            stacks: HashMap::default(),
-            virtuals: HashMap::default(),
-            rewind: None,
-            virtual_culled: HashSet::default(),
-            memo_since: 0,
-            virtual_fill: 0,
-            state_unchanged: false,
-            reuse: Default::default(),
-            virtual_inputs: HashMap::default(),
-            reveals: HashMap::default(),
-            reveal_chain: 0.0,
-            flights: Vec::new(),
-            launches: Default::default(),
-            pixel_snap: Default::default(),
-            row_dy: Vec::new(),
-            row_h: Vec::new(),
-            row_mask: Vec::new(),
-            row_lifts: Vec::new(),
-            fold_headers: HashMap::default(),
-            grow_acc: 0.0,
-            caught_up: 0.0,
-            slack_dt: 0.0,
-            focused: None,
-            keyboard_focus: false,
-            hover_focus: false,
-            typeahead: (String::new(), f64::NEG_INFINITY),
-            held: None,
-            modifier_keys: Default::default(),
-            full_keyboard_access: true,
-            tab_visits_controls: false,
-            modal_stack: Vec::new(),
-            focus_before_commit: None,
-            last_focused: None,
-            unmounted_focused: Vec::new(),
-            modal_index: None,
-            modal_members: Vec::new(),
-            loops: HashMap::default(),
-            loop_clock: Default::default(),
-            loops_active: false,
-            static_scales: HashMap::default(),
-            static_scale_settling: false,
-            time_scaled: false,
-            loop_wake: None,
-            surface_visible: true,
-            hovered: None,
-            hover_within: Vec::new(),
-            hover_gone: Vec::new(),
-            hover_shown: Vec::new(),
-            hover_pending: Vec::new(),
-            hover_paused: false,
-            hover_hold: Default::default(),
-            file_drag: Default::default(),
-            ime_area: None,
-            caret: None,
-            caret_watch: false,
-            layout_seen: Default::default(),
-            layout_fired: HashMap::default(),
-            screen_fired: HashMap::default(),
-            drawn_fired: HashMap::default(),
-            window_origin: (0.0, 0.0),
-            layout_echoes: 0,
-            caret_follow: false,
-            links: Default::default(),
-            text_sel: Default::default(),
-            sel_snapshot: Default::default(),
-            sel_heard: Default::default(),
-            input_click: Default::default(),
-            held_mods: Default::default(),
-            help: Default::default(),
-            help_delay: 0.5,
-            ime_reset: false,
-            copy_request: None,
-            paste_request: None,
-            read_requests: Vec::new(),
-            clipboard_reads: Vec::new(),
-            pill_copy: None,
-            next_clipboard_read: 0,
-            clear_secret_request: false,
-            clipboard: None,
-            shell_request: None,
-            minimize_request: false,
-            url_requests: Vec::new(),
-            open_urls_natively: false,
-            popups: Default::default(),
-            file_dialog: None,
-            file_dialog_answers: Vec::new(),
-            next_file_dialog: 0,
-            window_frame: None,
-            window_title: Default::default(),
-            fit_height: false,
-            fit_asked: None,
-            fit_hold: false,
-            fit_held: false,
-            window_resting: false,
-            popup_open: false,
-            pending: Tx::default(),
-            animating: false,
-            anim_sources: 0,
-            commit_why: 0,
-            paint_rank: None,
-            icon_aprons: Vec::new(),
-            settled: false,
-            events: Vec::new(),
-            record_events: true,
-            trace_channels: None,
-            stats: FrameStats::default(),
-            live_wake: crate::live::Wake::new(Arc::new(|| {})),
-            live_clock: Arc::new(()),
-            frame_target: None,
-            videos_active: false,
-            video_signature: 0,
-            window_focused: None,
-            keys_lost: false,
-            on_focus: None,
-            app_ime: Default::default(),
-            live_subscriptions: Vec::new(),
-            live_dirty: false,
-            live_only_skips: 0,
-            last_commit_clock: f64::NEG_INFINITY,
-            #[cfg(debug_assertions)]
-            live_only_check: true,
-            #[cfg(debug_assertions)]
-            live_check: None,
-            #[cfg(debug_assertions)]
-            live_checks: 0,
-            #[cfg(debug_assertions)]
-            live_only_warnings: Vec::new(),
-            key_warnings: None,
-            ambient: None,
-            press_at: (0.0, 0.0),
-            last_press: None,
-            double_armed: false,
-            press_clicks: Default::default(),
-            press_repeat: Default::default(),
-            press_down_t: 0.0,
-            press_moved: false,
-            press_cancelled: false,
-            titlebar: Default::default(),
-            double_click_interval: 0.5,
-            os_drag: true,
-            drag_out_armed: false,
-            drag_out_threshold: crate::drag_out::DRAG_THRESHOLD,
-            drag_out_request: None,
-            drag_ends: Default::default(),
-            drags_open: 0,
-            a11y: None,
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod layout {
+        #[allow(unused_imports)]
+        use super::{
+            Align, Anchor, HashMap, LayoutEngine, MRect, Measurement, Node, NodeId, ScrollState,
+            Side, anchor_bounds, anchor_bounds_zoomed, anchor_index, boundary_index,
+            clean_viewport_bounds, in_subtree, inherited_zoom, rect_all_finite, sanitize_zoom,
+            sticky, types, zoomed_gap, zoomed_rect,
+        };
+        #[allow(unused_imports)]
+        use crate::el::{Flow, Pin};
+        #[allow(unused_imports)]
+        use crate::runtime::memo_reuse::ReusedSpan;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::anchor::layout::*;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod deferred {
+            #[allow(unused_imports)]
+            use super::{
+                MRect, Measurement, Node, NodeId, anchor_bounds, anchor_bounds_zoomed,
+                anchor_index, anchor_position, boundary_index, clean_viewport_bounds,
+                clear_resolved_anchor, in_subtree, inherited_zoom, propagate_placed_subtree_with,
+                rect_all_finite, sanitize_zoom, sticky, store_resolved_anchor, zoomed_gap,
+                zoomed_rect,
+            };
+            #[allow(unused_imports)]
+            use crate::runtime::memo_reuse::ReusedSpan;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::anchor::layout::deferred::*;
+            #[path = "anchor/layout/deferred_tests.rs"]
+            mod deferred_tests;
         }
     }
 }
-
 #[cfg(test)]
-#[path = "runtime/tests/mod.rs"]
-mod tests;
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod api {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::api::elements;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::api::frame;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::api::motion;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::api::selection;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::api::*;
+
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod paint {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::api::paint::PaintBuffers;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::api::paint::*;
+        #[path = "api/paint_tests.rs"]
+        mod tests;
+    }
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod commit {
+    #[allow(unused_imports)]
+    use self::fired::Fired;
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::commit::*;
+    #[path = "commit/eager_scroll_cull_edge_tests.rs"]
+    mod eager_scroll_cull_edge_tests;
+    #[path = "commit/eager_scroll_cull_tests.rs"]
+    mod eager_scroll_cull_tests;
+    #[path = "commit/live_unbind_tests.rs"]
+    mod live_unbind_tests;
+    #[path = "commit/prune_tests.rs"]
+    mod prune_tests;
+    #[path = "commit/virtual_rows_culled_cache_tests.rs"]
+    mod virtual_rows_culled_cache_tests;
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod apply {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::apply::*;
+        #[path = "commit/apply_fast_tests.rs"]
+        mod fast_tests;
+        #[path = "commit/apply_lazy_tests.rs"]
+        mod lazy_tests;
+        #[path = "commit/settle_overscan_tests.rs"]
+        mod settle_overscan_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod exits {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::commit::apply::exits::*;
+            #[path = "commit/apply/exits_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod flying {
+            #[allow(unused_imports)]
+            use super::super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::commit::apply::flying::*;
+            #[path = "commit/apply/flying_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod growth {
+            #[allow(unused_imports)]
+            use self::helpers::{apply_causal_pinned_deltas, merge_growth_order, rides_from_end};
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::commit::apply::growth::*;
+            #[path = "commit/apply/growth_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod unkeyed {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::commit::apply::unkeyed::*;
+            #[cfg(debug_assertions)]
+            #[allow(unused_imports)]
+            use std::collections::BTreeSet;
+            #[cfg(debug_assertions)]
+            #[allow(unused_imports)]
+            use std::sync::Mutex;
+            #[path = "commit/apply/unkeyed_tests.rs"]
+            mod tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod apply_scratch {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::apply_scratch::*;
+        #[path = "commit/apply_scratch_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod eager_scroll_cull {
+        #[allow(unused_imports)]
+        use self::cache::{
+            CachedRows, RowSpan, collect_external_targets, ensure_row_text_shapes,
+            resolve_list_rows, subtree_end_reused,
+        };
+        #[allow(unused_imports)]
+        use self::eligibility::{
+            PinContext, inset_all_auto, list_style_eligible, margin_non_neg_no_auto,
+            node_has_transform_or_motion,
+        };
+        #[allow(unused_imports)]
+        use self::materialize::solve_single_row_subtree;
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::el::Flow;
+        #[allow(unused_imports)]
+        use rune_layout::{MIN_SCROLL_CULL_ROWS, ScrollCullTarget};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::eager_scroll_cull::*;
+        #[allow(unused_imports)]
+        use std::rc::Rc;
+        #[path = "commit/eager_scroll_cull/materialize_tests.rs"]
+        mod materialize_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod flatten {
+        #[allow(unused_imports)]
+        use self::cold::{pack_cold_owned, pack_cold_ref};
+        #[allow(unused_imports)]
+        use self::node_prep::{
+            inherit_hover_within, inherit_lang, resolve_path_and_id, take_foreground,
+        };
+        #[allow(unused_imports)]
+        use self::source::{
+            ChildEnv, ColdMeta, FlattenEl, Picture, ScrollXChild, StyleBuf, apply_scroll_x_child,
+            merge_path_handlers, picture_key, picture_side,
+        };
+        #[allow(unused_imports)]
+        use self::text_prep::{prepare_text, text_measure_key};
+        #[allow(unused_imports)]
+        use super::path::push_segment;
+        #[allow(unused_imports)]
+        use super::path::push_usize;
+        #[allow(unused_imports)]
+        use super::path::segment_matches_key;
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::el::ElFlags;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::flatten::cold;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::flatten::demote_input;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::flatten::flatten_node;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::flatten::flatten_with_buf;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::flatten::iter;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::flatten::node_prep;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::flatten::source;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::flatten::text_prep;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::flatten::*;
+        #[path = "commit/flatten_tests.rs"]
+        mod flatten_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod plain_reuse {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::commit::flatten::plain_reuse::*;
+            #[path = "commit/flatten/plain_reuse_tests.rs"]
+            mod plain_reuse_tests;
+            #[path = "commit/flatten/plain_reuse_unkeyed_tests.rs"]
+            mod plain_reuse_unkeyed_tests;
+            #[doc(hidden)]
+            #[path = "."]
+            pub mod container {
+                #[allow(unused_imports)]
+                use super::super::iter::FlattenInput;
+                #[allow(unused_imports)]
+                use super::super::*;
+                #[allow(unused_imports)]
+                use super::{MAX_PLAIN_REUSE_CHILDREN, try_reuse_plain_same_slot};
+                #[allow(unused_imports)]
+                pub use rune_runtime::runtime::commit::flatten::plain_reuse::container::*;
+                #[path = "commit/flatten/plain_reuse/container_tests.rs"]
+                mod container_tests;
+            }
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod live_size {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::live_size::*;
+        #[path = "commit/live_size/reflow_edge_tests.rs"]
+        mod live_text_reflow_edge_tests;
+        #[path = "commit/live_text_reflow_tests.rs"]
+        mod live_text_reflow_tests;
+        #[path = "commit/live_size_review_tests.rs"]
+        mod review_tests;
+        #[path = "commit/live_size_tests.rs"]
+        mod tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod indices {
+            #[allow(unused_imports)]
+            use super::super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::commit::live_size::indices::*;
+            #[path = "commit/live_size/indices_tests.rs"]
+            mod tests;
+            #[path = "commit/live_size/text_reuse_tests.rs"]
+            mod text_reuse_tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod reflow {
+            #[allow(unused_imports)]
+            use super::super::*;
+            #[allow(unused_imports)]
+            use crate::el::{Anchor, Flow, Pin};
+            #[allow(unused_imports)]
+            use crate::runtime::anchor::{anchor_index_in, boundary_index_live};
+            #[allow(unused_imports)]
+            use crate::runtime::key_index::KeyIndex;
+            #[allow(unused_imports)]
+            use crate::runtime::types::InputIndices;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::commit::live_size::reflow::*;
+            #[path = "commit/live_size/reflow_rebuild_tests.rs"]
+            mod reflow_rebuild_tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod measure {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::el::ElFlags;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::measure::*;
+        #[path = "commit/region_virtual_rows_tests.rs"]
+        mod region_virtual_rows_tests;
+        #[path = "commit/measure/tests.rs"]
+        mod tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod virtuals {
+            #[allow(unused_imports)]
+            use self::scroll_ctx::{
+                AxisScrollCtx, HintedIter, OwnedAxisScrollCtx, WindowedList, windowed_lists,
+            };
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::commit::measure::virtuals::*;
+            #[path = "commit/measure/virtuals/axis_scrollport_tests.rs"]
+            mod axis_scrollport_tests;
+            #[path = "commit/measure/virtuals/grid_measure_tests.rs"]
+            mod grid_measure_tests;
+            #[doc(hidden)]
+            #[path = "."]
+            pub mod keeps {
+                #[allow(unused_imports)]
+                use crate::runtime::virtual_list::enclosing_growth as eg;
+                #[allow(unused_imports)]
+                pub use rune_runtime::runtime::commit::measure::virtuals::keeps::*;
+                #[path = "commit/measure/virtuals/keeps_tests.rs"]
+                mod tests;
+            }
+            #[doc(hidden)]
+            #[path = "."]
+            pub mod resize_proportion {
+                #[allow(unused_imports)]
+                use super::*;
+                #[allow(unused_imports)]
+                use crate::el::virtual_list::{SelectBudget, VirtualList, VirtualListUndo};
+                #[allow(unused_imports)]
+                pub use rune_runtime::runtime::commit::measure::virtuals::resize_proportion::*;
+                #[path = "commit/measure/virtuals/resize_proportion_tests.rs"]
+                mod tests;
+            }
+            #[doc(hidden)]
+            #[path = "."]
+            pub mod window {
+                #[allow(unused_imports)]
+                use super::scroll_ctx::{exact_need_for_virtual, warn_virtual_once};
+                #[allow(unused_imports)]
+                use super::*;
+                #[allow(unused_imports)]
+                pub use rune_runtime::runtime::commit::measure::virtuals::window::*;
+                #[path = "commit/measure/virtuals/window_tests.rs"]
+                mod tests;
+            }
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod memo_reuse {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::memo_reuse::*;
+        #[path = "memo_reuse_live_text_tests.rs"]
+        mod live_text_tests;
+        #[path = "memo_reuse_scaling_tests.rs"]
+        mod scaling_tests;
+        #[path = "memo_reuse_tests.rs"]
+        mod tests;
+        #[path = "commit/wrap_glide_reuse_tests.rs"]
+        mod wrap_glide_reuse_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod cache_commit {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::commit::memo_reuse::cache_commit::*;
+            #[path = "commit/memo_reuse/cache_commit_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod parked {
+            #[allow(unused_imports)]
+            use self::data::{NestedFlat, ParkedAt, ParkedFlatCore, ParkedLayoutSnap};
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::commit::memo_reuse::parked::*;
+            #[allow(unused_imports)]
+            use std::collections::VecDeque;
+            #[path = "commit/memo_reuse/parked_row_tests.rs"]
+            mod row_tests;
+            #[path = "commit/memo_reuse/parked_tests.rs"]
+            mod tests;
+            #[path = "commit/memo_reuse/parked_warm_tests.rs"]
+            mod warm_tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod siblings {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::commit::memo_reuse::siblings::*;
+            #[path = "commit/memo_reuse/siblings_tests.rs"]
+            mod tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod parked_virtuals {
+        #[allow(unused_imports)]
+        use crate::el::virtual_list::{VirtualList, VirtualParkEnv};
+        #[allow(unused_imports)]
+        use crate::runtime::HashMap;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::parked_virtuals::*;
+        #[allow(unused_imports)]
+        use std::collections::VecDeque;
+        #[path = "commit/parked_virtuals_tests.rs"]
+        mod tests;
+        #[cfg(not(target_arch = "wasm32"))]
+        #[path = "commit/parked_virtuals_trim_tests.rs"]
+        mod trim_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod portal {
+        #[allow(unused_imports)]
+        use super::path::{portal_prefix, push_portal_root, push_segment};
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::el::portal::PortalFlags;
+        #[allow(unused_imports)]
+        use crate::el::portal::{overlay_target_gen, portal_gen, scan_portal_flags};
+        #[allow(unused_imports)]
+        use crate::el::{ElFlags, EscapeBand, Flow, OverlayTarget, PortalMeta, PortalSlot};
+        #[allow(unused_imports)]
+        use rune_motion::Spring;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::portal::*;
+        #[allow(unused_imports)]
+        use std::collections::VecDeque;
+        #[allow(unused_imports)]
+        use std::rc::Rc;
+        #[path = "commit/portal_lifecycle_tests.rs"]
+        mod lifecycle_tests;
+        #[path = "commit/portal_regression_tests.rs"]
+        mod regression_tests;
+        #[path = "commit/portal_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod prune {
+        #[allow(unused_imports)]
+        use self::flags::{
+            F_ABOVE, F_BACKDROP_BOUNDARY, F_CACHE, F_DISABLED, F_DISSOLVE, F_DRAWN_LAYOUT,
+            F_EXPLICIT_CURSOR, F_GROUP_MOTION, F_GROUP_SCALE, F_HOVER_ALONE, F_HOVER_CHANGE,
+            F_HOVER_GROUP, F_HOVER_OR_PRESS, F_HOVER_SCALE, F_HOVER_SHARE, F_ICON_HELP, F_KEY_UP,
+            F_LINK_HELP, F_LINK_HOVER, F_LIVE_PIXELS, F_LOOP, F_MOUNT, F_NON_PREORDER,
+            F_PAINT_ORDER, F_PIXEL_ASPECT, F_POINTER_LOCK, F_POINTER_MOVE, F_RAISE,
+            F_RETAINED_LAYER, F_SECURE, F_STICKY, F_TEXT_HELP, F_TEXT_HOVER_OFFSET, F_UNMOUNT,
+            classify_node_flags, propagate_secure_flags,
+        };
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::prune::*;
+        #[path = "commit/incremental_lists_tests.rs"]
+        mod incremental_lists_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod relayout {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::relayout::measure;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::relayout::*;
+        #[path = "commit/relayout/paragraph_reuse_tests.rs"]
+        mod paragraph_reuse_tests;
+        #[path = "commit/relayout/tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod remount {
+        #[allow(unused_imports)]
+        use self::emit::{ListPlan, Plan};
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::remount::*;
+        #[path = "commit/remount/boundary_fallback_tests.rs"]
+        mod boundary_fallback_tests;
+        #[path = "commit/remount/boundary_multi_tests.rs"]
+        mod boundary_multi_tests;
+        #[path = "commit/remount/boundary_overlay_tests.rs"]
+        mod boundary_overlay_tests;
+        #[path = "commit/remount/boundary_parity_tests.rs"]
+        mod boundary_parity_tests;
+        #[path = "commit/remount/boundary_scoping_tests.rs"]
+        mod boundary_scoping_tests;
+        #[path = "commit/remount/scratch_tests.rs"]
+        mod scratch_tests;
+        #[path = "commit/settle_unpinned_tests.rs"]
+        mod settle_unpinned_tests;
+        #[path = "commit/remount/tests.rs"]
+        mod tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod boundary {
+            #[allow(unused_imports)]
+            use self::validation::{fixed_box_edges_ok, is_auto_or_fixed_lpa, is_fixed_lpa};
+            #[allow(unused_imports)]
+            use super::emit::{ListPlan, Plan};
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::commit::remount::boundary::*;
+            #[doc(hidden)]
+            #[path = "."]
+            pub mod reads {
+                #[allow(unused_imports)]
+                use super::*;
+                #[allow(unused_imports)]
+                pub use rune_runtime::runtime::commit::remount::boundary::reads::*;
+                #[path = "commit/remount/boundary/reads_tests.rs"]
+                mod tests;
+            }
+            #[doc(hidden)]
+            #[path = "."]
+            pub mod solve {
+                #[allow(unused_imports)]
+                use super::*;
+                #[allow(unused_imports)]
+                use super::{
+                    EmitBoundary, RemountBoundaryBlocker, RemountBoundaryEnv,
+                    validate_interior_subtree,
+                };
+                #[allow(unused_imports)]
+                use crate::el::{Flow, Pin};
+                #[allow(unused_imports)]
+                pub use rune_runtime::runtime::commit::remount::boundary::solve::*;
+                #[path = "commit/remount/boundary/solve_tests.rs"]
+                mod solve_tests;
+            }
+            #[doc(hidden)]
+            #[path = "."]
+            pub mod validation {
+                #[allow(unused_imports)]
+                use super::*;
+                #[allow(unused_imports)]
+                use crate::el::Pin;
+                #[allow(unused_imports)]
+                pub use rune_runtime::runtime::commit::remount::boundary::validation::*;
+                #[path = "commit/remount/boundary/validation_tests.rs"]
+                mod tests;
+            }
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod retained {
+        #[allow(unused_imports)]
+        use self::eligibility::{
+            arr_close, el_splice_blocker, has_interior_scrollport, move_slice_preserving_inputs,
+            node_has_external_layout_dep, node_subtree_spliceable, path_eq_or_under, rect_close,
+            repair_child_keys,
+        };
+        #[allow(unused_imports)]
+        use self::solve::{
+            UntouchedScan, has_definite_size, is_independent_subtree_container,
+            mark_plans_dirty_to_root,
+        };
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::memo::retained::{RetainedBuilderFn, RetainedFallbackReason};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::retained::*;
+        #[allow(unused_imports)]
+        use std::rc::Rc;
+        #[path = "commit/retained/latch_tests.rs"]
+        mod latch_tests;
+        #[path = "commit/retained/scroll_splice_tests.rs"]
+        mod scroll_splice_tests;
+        #[path = "commit/retained/subtree_layout_tests.rs"]
+        mod subtree_layout_tests;
+        #[path = "commit/retained/virtual_splice_tests.rs"]
+        mod virtual_splice_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod eligibility {
+            #[allow(unused_imports)]
+            use super::solve::UntouchedScan;
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            use crate::el::ElFlags;
+            #[allow(unused_imports)]
+            use crate::memo::retained::{EnvStamp, RetainedFallbackReason};
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::commit::retained::eligibility::*;
+            #[allow(unused_imports)]
+            use std::ops::Range;
+            #[path = "commit/retained/ime_splice_tests.rs"]
+            mod ime_splice_tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod text_layout {
+        #[allow(unused_imports)]
+        use self::elision::{cut_bounds, has_pill_overlap};
+        #[allow(unused_imports)]
+        use self::leaf_measure::placeholder_height;
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::CeilTo;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::ChangedParagraphs;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::FIT_SLACK;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::ReleasedText;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::ReleasedTextMap;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::can_keep_carried_single_line_layout;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::can_keep_live_text_layout;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::can_keep_reused_text_layout;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::caret_index;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::clamped_height;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::content_width;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::custom_elision;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::edited;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::elide_custom_layout;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::line_alignment;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::needs_inline_placement;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::placeholder_indent;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::placeholder_measure_key;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::placeholder_options;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::placeholder_vgap;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::placeholder_wraps;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::plain_wrap;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::release_kept_layouts;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::release_non_paragraph_layout;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::seq_columns_height_changed;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::single_line_fits_without_elision;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::single_line_offset;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::single_line_scroll;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::text_extent;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::text_height;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::text_width_sensitive;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::text_x;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::text_x_flow;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::text_y;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::commit::text_layout::*;
+        #[path = "commit/text_layout_reuse_tests.rs"]
+        mod reuse_tests;
+        #[path = "commit/text_layout_tests.rs"]
+        mod tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod elision {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::commit::text_layout::elision::Elision;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::commit::text_layout::elision::*;
+            #[doc(hidden)]
+            #[path = "."]
+            pub mod bounded {
+                #[allow(unused_imports)]
+                use super::super::{FIT_SLACK, Rc, TextSpec, TextSystem};
+                #[allow(unused_imports)]
+                use super::{
+                    Elision, cut_bounds, last_line_width, spec_elide_keys, spec_middle_options,
+                };
+                #[allow(unused_imports)]
+                use crate::text::BrokenParagraph;
+                #[allow(unused_imports)]
+                pub use rune_runtime::runtime::commit::text_layout::elision::bounded::*;
+                #[path = "commit/text_layout/elision/bounded_tests.rs"]
+                mod tests;
+            }
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod leaf_measure {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::commit::text_layout::leaf_measure::*;
+            #[path = "commit/text_layout/leaf_measure_tests.rs"]
+            mod tests;
+        }
+    }
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod cx {
+    #[allow(unused_imports)]
+    use crate::{El, col, el, row, text};
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::cx::*;
+    #[path = "cx/display_features_tests.rs"]
+    mod display_features_tests;
+    #[path = "cx/edr_headroom_tests.rs"]
+    mod edr_headroom_tests;
+    #[path = "cx/network_status_tests.rs"]
+    mod network_status_tests;
+    #[path = "cx/provided_tests.rs"]
+    mod provided_tests;
+    #[path = "cx/shader_status_tests.rs"]
+    mod shader_status_tests;
+    #[path = "cx/viewport_tests.rs"]
+    mod viewport_tests;
+    #[path = "cx/window_size_tests.rs"]
+    mod window_size_tests;
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod edr_headroom {
+        #[allow(unused_imports)]
+        use crate::runtime::RuntimeCore;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::cx::edr_headroom::*;
+        #[path = "cx/edr_headroom_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod keyboard_inset {
+        #[allow(unused_imports)]
+        use crate::el::KeyboardDismissMode;
+        #[allow(unused_imports)]
+        use crate::runtime::RuntimeCore;
+        #[allow(unused_imports)]
+        use crate::runtime::input::action::Action;
+        #[allow(unused_imports)]
+        use rune_motion::NodeId;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::cx::keyboard_inset::*;
+        #[path = "cx/keyboard_inset_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod network_status {
+        #[allow(unused_imports)]
+        use crate::runtime::{AppDriver, RuntimeCore};
+        #[allow(unused_imports)]
+        use crate::{NetworkStatus, PanicPhase};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::cx::network_status::*;
+        #[path = "cx/network_status_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod shader_status {
+        #[allow(unused_imports)]
+        use crate::runtime::RuntimeCore;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::cx::shader_status::*;
+        #[path = "cx/shader_status_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod viewport {
+        #[allow(unused_imports)]
+        use crate::Cx;
+        #[allow(unused_imports)]
+        use crate::runtime::RuntimeCore;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::cx::viewport::*;
+        #[path = "cx/viewport_tests.rs"]
+        mod tests;
+    }
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod edge_pump {
+    #[allow(unused_imports)]
+    use crate::machine::{Attempt, Effects, Seq};
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::edge_pump::*;
+    #[path = "edge_pump/tests.rs"]
+    mod tests;
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod elements {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::elements::MatchedHandover;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::elements::Pose;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::elements::*;
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod inspect {
+        #[cfg(feature = "media")]
+        #[allow(unused_imports)]
+        use super::super::HashMap;
+        #[allow(unused_imports)]
+        use super::super::{
+            Color, HashSet, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore,
+            group_paint_lit, over, paint, paint_tracks, premul, step_up, types,
+        };
+        #[allow(unused_imports)]
+        use rune_layout::prelude::{CompactLength, CoreStyle, Display, FlexboxContainerStyle};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::elements::inspect::*;
+        #[path = "elements/inspect_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod occluders {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::elements::occluders::Occluder;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::elements::occluders::*;
+        #[path = "elements/occluders_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod overflow {
+        #[allow(unused_imports)]
+        use super::super::{Node, RuntimeCore, is_elided_inline_child};
+        #[allow(unused_imports)]
+        use crate::text::TextFlow;
+        #[allow(unused_imports)]
+        use rune_layout::prelude::{CompactLength, Display, FlexDirection as TaffyFlexDirection};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::elements::overflow::*;
+        #[cfg(debug_assertions)]
+        #[allow(unused_imports)]
+        use std::cell::RefCell;
+        #[path = "elements/overflow_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod role_query {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::a11y::{Action, ActionData, ActionRequest, Role, TreeId};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::elements::role_query::RoleQueryError;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::elements::role_query::*;
+        #[path = "elements/role_query_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod text_hit {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::elements::text_hit::*;
+        #[path = "elements/text_hit_tests.rs"]
+        mod tests;
+    }
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod font_families {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::font_families::*;
+    #[path = "font_families_tests.rs"]
+    mod tests;
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod frame {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::frame::motion;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::frame::*;
+    #[path = "frame/cold_outline_guard_tests.rs"]
+    mod cold_outline_guard_tests;
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod hidden {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::frame::hidden::*;
+        #[path = "frame/app_wake_tests.rs"]
+        mod app_wake_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod idle_paint {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::frame::idle_paint::*;
+        #[path = "frame/idle_paint_draw_tests.rs"]
+        mod draw_tests;
+        #[path = "frame/idle_paint_hover_tests.rs"]
+        mod hover_tests;
+        #[path = "frame/idle_paint_loop_tests.rs"]
+        mod loop_tests;
+        #[path = "frame/pixels_fast_tests.rs"]
+        mod pixels_fast_tests;
+        #[path = "frame/idle_paint_stamp_tests.rs"]
+        mod stamp_tests;
+        #[path = "frame/idle_paint_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod mount {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::frame::mount::*;
+        #[path = "frame/mount_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod wakes {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::frame::wakes::*;
+        #[path = "frame/wakes_focus_tests.rs"]
+        mod focus_tests;
+        #[path = "frame/wakes_tests.rs"]
+        mod tests;
+        #[path = "frame/wall_wakes_tests.rs"]
+        mod wall_tests;
+    }
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod hooks {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::hooks::grid;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::hooks::selection;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::hooks::*;
+    #[allow(unused_imports)]
+    use std::rc::Rc;
+    #[cfg(all(target_os = "windows", feature = "media"))]
+    #[allow(unused_imports)]
+    use std::sync::Arc;
+    #[allow(unused_imports)]
+    use std::sync::OnceLock;
+    #[path = "hooks_tests.rs"]
+    mod tests;
+}
+#[cfg(test)]
+#[cfg(feature = "hot")]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod hot {
+    #[allow(unused_imports)]
+    use crate::runtime::Waker;
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::hot::patched_or_original;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::hot::*;
+    #[allow(unused_imports)]
+    use std::path::Path;
+    #[allow(unused_imports)]
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    #[allow(unused_imports)]
+    use std::sync::{Arc, Mutex, OnceLock};
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(unused_imports)]
+    use std::time::Duration;
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod library {
+        #[allow(unused_imports)]
+        use super::Hub;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::hot::library::*;
+        #[allow(unused_imports)]
+        use std::fmt;
+        #[allow(unused_imports)]
+        use std::fs;
+        #[allow(unused_imports)]
+        use std::io::{BufRead, BufReader, Write};
+        #[allow(unused_imports)]
+        use std::net::{SocketAddr, TcpStream};
+        #[allow(unused_imports)]
+        use std::path::{Path, PathBuf};
+        #[allow(unused_imports)]
+        use std::sync::{Mutex, OnceLock};
+        #[allow(unused_imports)]
+        use std::time::Duration;
+        #[path = "hot/library_tests.rs"]
+        mod tests;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod ws {
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::hot::ws::*;
+        #[allow(unused_imports)]
+        use std::collections::hash_map::RandomState;
+        #[allow(unused_imports)]
+        use std::hash::{BuildHasher, Hasher};
+        #[allow(unused_imports)]
+        use std::io::{self, BufRead, BufReader, Read, Write};
+        #[allow(unused_imports)]
+        use std::net::{SocketAddr, TcpStream};
+        #[allow(unused_imports)]
+        use std::sync::atomic::{AtomicU64, Ordering};
+        #[path = "hot/ws_tests.rs"]
+        mod tests;
+    }
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod input {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::input::api;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::input::*;
+    #[path = "input/aria_disabled_pressable_tests.rs"]
+    mod aria_disabled_pressable_tests;
+    #[path = "input/input_cause_tests.rs"]
+    mod input_cause_tests;
+    #[path = "input/substitutions_tests.rs"]
+    mod substitutions_tests;
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod action {
+        #[cfg(debug_assertions)]
+        #[allow(unused_imports)]
+        use self::queue::{handler_name_for, stall_path};
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::action::Action;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::action::PasteTarget;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::action::SecondaryRepost;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::action::WheelAction;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::action::WheelRepost;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::action::WheelRepostTarget;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::action::dispatch;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::action::host_callbacks;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::action::queue;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::action::*;
+        #[path = "input/action_merge_tests.rs"]
+        mod merge_tests;
+        #[path = "input/action_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod app_drag {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::machine::Effects;
+        #[allow(unused_imports)]
+        use rune_el::app_drag::{
+            AppDragId, AppDragWindowId, DragPayload, PayloadDragEndFn, PayloadDragOutcome,
+            PayloadHoverFn,
+        };
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::app_drag::dispatch;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::app_drag::pointer;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::app_drag::*;
+        #[path = "input/app_drag/handoff_tests.rs"]
+        mod handoff_tests;
+        #[path = "input/app_drag/multi_type_tests.rs"]
+        mod multi_type_tests;
+        #[path = "input/app_drag_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod app_ime {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::app_ime::KeyboardEdit;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::app_ime::KeyboardTarget;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::app_ime::*;
+        #[path = "input/app_ime_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod arena {
+        #[allow(unused_imports)]
+        use crate::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::arena::*;
+        #[path = "input/arena/dispatch_tests.rs"]
+        mod dispatch_tests;
+        #[path = "input/arena/tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod autoscroll {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::PointerButton;
+        #[allow(unused_imports)]
+        use crate::machine::{Attempt, Effects, Seq};
+        #[allow(unused_imports)]
+        use crate::runtime::scroll::snap as scroll_snap;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::autoscroll::*;
+        #[path = "input/autoscroll_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod capture {
+        #[allow(unused_imports)]
+        use crate::PointerButton;
+        #[allow(unused_imports)]
+        use crate::el::Drag;
+        #[allow(unused_imports)]
+        use crate::runtime::types::TreeState;
+        #[allow(unused_imports)]
+        use rune_motion::NodeId;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::capture::*;
+        #[path = "input/capture_hit_tests.rs"]
+        mod hit_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod directional_focus {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::edit::Key;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::directional_focus::*;
+        #[path = "input/directional_focus_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod drop {
+        #[allow(unused_imports)]
+        use self::handles::DragPayload;
+        #[allow(unused_imports)]
+        use self::hold::{FileHold, HoldEffect, HoldEvent, step_hold};
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::drag_out::{DragOperation, DragOperations};
+        #[allow(unused_imports)]
+        use crate::el::drop::{DropFileHandlesFn, DropFilesFn};
+        #[allow(unused_imports)]
+        use crate::el::{DropDescription, DropFeedback, DropHoverFn, FileDragId, PointerEvent};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::drop::hover;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::drop::*;
+        #[allow(unused_imports)]
+        use std::path::PathBuf;
+        #[allow(unused_imports)]
+        use std::rc::Rc;
+        #[path = "input/drop/drop_tests.rs"]
+        mod drop_tests;
+        #[path = "input/drop_hold_tests.rs"]
+        mod hold_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod edge_drag {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::SwipeEdge;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::edge_drag::*;
+        #[path = "input/edge_drag_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod field_menu {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::labels::label;
+        #[allow(unused_imports)]
+        use crate::popup_menu::{PopupAnchor, Request};
+        #[allow(unused_imports)]
+        use crate::{Key, Label, Mods, PopupItem, PopupMenu};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::field_menu::*;
+        #[path = "input/field_menu_disable_tests.rs"]
+        mod disable_tests;
+        #[path = "input/field_menu_selection_tests.rs"]
+        mod selection_tests;
+        #[path = "input/field_menu_spell_tests.rs"]
+        mod spell_tests;
+        #[path = "input/field_menu_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod focus {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::edit::Key;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::focus::keys;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::focus::*;
+        #[path = "input/focus/back_gesture_tests.rs"]
+        mod back_gesture_tests;
+        #[path = "input/focus/boundary_exit_tests.rs"]
+        mod boundary_exit_tests;
+        #[path = "input/focus_change_tests.rs"]
+        mod change_tests;
+        #[path = "input/focus/disabled_request_tests.rs"]
+        mod disabled_request_tests;
+        #[path = "input/focus/follows_tests.rs"]
+        mod follows_tests;
+        #[path = "input/focus/group_config_tests.rs"]
+        mod group_config_tests;
+        #[path = "input/focus/group_ring_tests.rs"]
+        mod group_ring_tests;
+        #[path = "input/focus_key_tests.rs"]
+        mod key_tests;
+        #[path = "input/focus/keyboard_only_tests.rs"]
+        mod keyboard_only_tests;
+        #[path = "input/focus/landmark_entry_tests.rs"]
+        mod landmark_entry_tests;
+        #[path = "input/focus/magic_tap_tests.rs"]
+        mod magic_tap_tests;
+        #[path = "input/focus/ring_tests.rs"]
+        mod ring_tests;
+        #[path = "input/focus/step_in_tests.rs"]
+        mod step_in_tests;
+        #[path = "input/focus/tab_always_tests.rs"]
+        mod tab_always_tests;
+        #[path = "input/focus_tab_view_tests.rs"]
+        mod tab_view_tests;
+        #[path = "input/focus_tests.rs"]
+        mod tests;
+        #[path = "input/focus_tracked_tests.rs"]
+        mod tracked_tests;
+        #[path = "input/focus/type_select_tests.rs"]
+        mod type_select_tests;
+        #[path = "input/focus/virtual_group_tests.rs"]
+        mod virtual_group_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod sync {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::input::focus::sync::*;
+            #[path = "input/focus/settle_focus_tests.rs"]
+            mod settle_focus_tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod gesture {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::input::canvas_input::CanvasInput;
+        #[allow(unused_imports)]
+        use crate::machine::Attempt;
+        #[allow(unused_imports)]
+        use crate::runtime::scroll_x::WheelOwner;
+        #[allow(unused_imports)]
+        use crate::{GesturePhase, MagnifyEvent, PointerButton, RotateEvent, WheelEvent};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::gesture::*;
+        #[path = "input/disabled_gesture_tests.rs"]
+        mod disabled_gesture_tests;
+        #[path = "input/gesture_tests.rs"]
+        mod gesture_tests;
+        #[path = "input/modal_wheel_tests.rs"]
+        mod modal_wheel_tests;
+        #[path = "input/gesture_routing_tests.rs"]
+        mod tests;
+        #[path = "input/wheel_passes_below_tests.rs"]
+        mod wheel_passes_below_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod wheel {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            use crate::input::canvas_input::WheelRoute;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::input::gesture::wheel::*;
+            #[path = "input/gesture/wheel_tests.rs"]
+            mod tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod help {
+        #[allow(unused_imports)]
+        use self::machine::*;
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::help::*;
+        #[path = "input/help_anchor_tests.rs"]
+        mod anchor_tests;
+        #[path = "input/help_keys_tests.rs"]
+        mod key_tests;
+        #[path = "input/help_tests.rs"]
+        mod tests;
+        #[path = "input/text_help_tests.rs"]
+        mod text_help_tests;
+        #[path = "input/help_wait_tests.rs"]
+        mod wait_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod draw {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::input::help::draw::*;
+            #[path = "input/help/draw_snapshot_tests.rs"]
+            mod snapshot_tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod hit {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::hit::*;
+        #[path = "input/hit/index_tests.rs"]
+        mod index_tests;
+        #[path = "input/hit/large_content_tests.rs"]
+        mod large_content_tests;
+        #[path = "input/hit/packed_tests.rs"]
+        mod packed_tests;
+        #[path = "input/hit/presented_cursor_tests.rs"]
+        mod presented_cursor_tests;
+        #[path = "input/hit/register_tests.rs"]
+        mod register_tests;
+        #[path = "input/hit_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod hover {
+        #[allow(unused_imports)]
+        use self::hold::{Within, set_opt_path, sync_within_paths};
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::hover::*;
+        #[path = "hover_capture_tests.rs"]
+        mod capture_tests;
+        #[path = "hover_shared_capture_tests.rs"]
+        mod shared_capture_tests;
+        #[path = "hover_tests.rs"]
+        mod tests;
+        #[path = "input/hover/touch_hover_tests.rs"]
+        mod touch_hover_tests;
+        #[path = "hover_within_tests.rs"]
+        mod within_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod interaction {
+            #[allow(unused_imports)]
+            use super::hold::{FlipKind, retain_active_track, track_active_id};
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::input::hover::interaction::*;
+            #[path = "input/hover/interaction_tests.rs"]
+            mod tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod hover_delay {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::machine::Effects;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::hover_delay::*;
+        #[path = "input/hover_delay_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod key_releases {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::PhysicalKeyCode;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::key_releases::*;
+        #[path = "input/space_release_tests.rs"]
+        mod space_release_tests;
+        #[path = "input/key_releases_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod keymap {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::el::{KeymapSnapshot, KeymapTxOp};
+        #[allow(unused_imports)]
+        use crate::input::keymap::machine::{
+            BufferedKey, ChordEffect, ChordEvent, ChordMachine, PendingScope,
+        };
+        #[allow(unused_imports)]
+        use crate::input::keymap::{ActionScope, KeyContext, KeySequence, Keymap};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::keymap::*;
+        #[allow(unused_imports)]
+        use std::rc::Rc;
+        #[path = "input/keymap/focus_chain_tests.rs"]
+        mod focus_chain_tests;
+        #[path = "input/keymap_tests.rs"]
+        mod tests;
+        #[path = "input/keymap/window_fallback_tests.rs"]
+        mod window_fallback_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod keys {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::keys::scroll;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::keys::*;
+        #[path = "input/key_layer_tests.rs"]
+        mod key_layer_tests;
+        #[path = "input/key_platform_tests.rs"]
+        mod key_platform_tests;
+        #[path = "input/key_preview_tests.rs"]
+        mod key_preview_tests;
+        #[path = "input/key_scroll_tests.rs"]
+        mod key_scroll_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod long_press {
+        #[allow(unused_imports)]
+        use super::pointer::velocity::DragVelocity;
+        #[allow(unused_imports)]
+        use super::touch::{HoldEvent, TouchHoldPolicy};
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::runtime::types::TreeState;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::long_press::*;
+        #[path = "input/long_press_pointer_kinds_tests.rs"]
+        mod pointer_kinds_tests;
+        #[path = "input/long_press_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod modal_focus {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::modal_focus::*;
+        #[path = "input/modal_scope_tests.rs"]
+        mod scope_tests;
+        #[path = "input/modal_focus_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod modifier_keys {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::runtime::motion::live_check::fold_retained;
+        #[allow(unused_imports)]
+        use crate::{Key, Modifier, Mods, PhysicalInput, PhysicalKeyCode as Code};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::modifier_keys::*;
+        #[path = "input/modifier_keys_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod paste {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::paste::MAX_PENDING_PASTES;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::paste::PasteRequest;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::paste::*;
+        #[allow(unused_imports)]
+        use std::collections::VecDeque;
+        #[path = "input/paste_tests.rs"]
+        mod paste_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod physical {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::runtime::motion::live_check::fold_retained;
+        #[allow(unused_imports)]
+        use crate::{PhysicalInput, PhysicalKeyCode};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::physical::Unhandled;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::physical::*;
+        #[path = "input/modifier_batch_tests.rs"]
+        mod modifier_batch_tests;
+        #[path = "input/physical_activation_tests.rs"]
+        mod physical_activation_tests;
+        #[path = "input/physical_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod pointer {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::pointer::*;
+        #[path = "input/pointer/click_slop_tests.rs"]
+        mod click_slop_tests;
+        #[path = "input/pointer/control_click_presses_tests.rs"]
+        mod control_click_presses_tests;
+        #[path = "input/pointer/event_time_tests.rs"]
+        mod event_time_tests;
+        #[path = "input/pointer/map_tests.rs"]
+        mod map_tests;
+        #[path = "input/pointer/modified_press_tests.rs"]
+        mod modified_press_tests;
+        #[path = "input/pointer/pressing_change_tests.rs"]
+        mod pressing_change_tests;
+        #[path = "input/pointer/telemetry_tests.rs"]
+        mod telemetry_tests;
+        #[path = "input/pointer/warmup_tests.rs"]
+        mod warmup_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod claim {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            use crate::machine::Effects;
+            #[allow(unused_imports)]
+            use rune_motion::NodeId;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::input::pointer::claim::*;
+            #[path = "input/pointer/claims_drag_axis_handoff_tests.rs"]
+            mod handoff_tests;
+            #[path = "input/pointer/claims_drag_axis_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod drag {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::input::pointer::drag::*;
+            #[path = "input/pointer/cancel_touch_modal_tests.rs"]
+            mod cancel_touch_modal_tests;
+            #[path = "input/pointer/drag_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod press {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::input::pointer::press::*;
+            #[path = "input/pointer/press_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod velocity {
+            #[allow(unused_imports)]
+            use crate::runtime::RuntimeCore;
+            #[allow(unused_imports)]
+            use crate::runtime::scroll_trackpad::VelocityTrack;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::input::pointer::velocity::*;
+            #[path = "input/pointer/velocity_tests.rs"]
+            mod tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod pointer_lock {
+        #[allow(unused_imports)]
+        use crate::{PointerButton, PointerButtonEvent, PointerGrab, PointerMode};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::pointer_lock::*;
+        #[allow(unused_imports)]
+        use std::cell::RefCell;
+        #[allow(unused_imports)]
+        use std::rc::Rc;
+        #[path = "input/pointer_mode_tests.rs"]
+        mod mode_tests;
+        #[path = "input/pointer_lock_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod popup_fallback {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::machine::Effects;
+        #[allow(unused_imports)]
+        use crate::popup_menu::{PopupAnchor, PopupMenuRequest};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::popup_fallback::*;
+        #[path = "input/popup_fallback_open_tests.rs"]
+        mod open_tests;
+        #[path = "input/popup_fallback_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod press_repeat {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::machine::{Attempt, Effects, Seq};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::press_repeat::*;
+        #[path = "input/press_repeat_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod press_run {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::press_run::*;
+        #[path = "input/press_run_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod primary_selection {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::clipboard::tx::PrimaryProvider;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::primary_selection::*;
+        #[allow(unused_imports)]
+        use std::hash::BuildHasher;
+        #[path = "input/primary_selection_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod secondary {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::secondary::*;
+        #[path = "input/modal_secondary_repost_tests.rs"]
+        mod modal_secondary_repost_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod titlebar {
+        #[allow(unused_imports)]
+        use super::*;
+        #[cfg(target_os = "windows")]
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::titlebar::DragHit;
+        #[cfg(target_os = "windows")]
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::titlebar::DragHitKind;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::titlebar::WindowMenu;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::titlebar::WindowMenuTrigger;
+        #[cfg(target_os = "windows")]
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::titlebar::drag_hit_at;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::titlebar::*;
+        #[path = "input/titlebar_caption_motion_tests.rs"]
+        mod caption_motion_tests;
+        #[path = "input/titlebar_press_tests.rs"]
+        mod press_tests;
+        #[path = "input/titlebar_tests.rs"]
+        mod tests;
+        #[path = "input/titlebar_window_menu_tests.rs"]
+        mod window_menu_tests;
+        #[path = "input/titlebar_zoom_tests.rs"]
+        mod zoom_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod touch {
+        #[allow(unused_imports)]
+        use self::hold::{HOST_HOLD_FALLBACK, compensated_hold_due, hold_duration};
+        #[allow(unused_imports)]
+        use self::hold::{LONG_PRESS, sanitize_long_press};
+        #[allow(unused_imports)]
+        use super::touch_machine::{Finger, PanOrigin};
+        #[allow(unused_imports)]
+        use super::touch_machine::{
+            Mode, SlopResolution, TouchEffect, TouchInput, TouchState, TwoFingerTargets, step_touch,
+        };
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::machine::{Attempt, Effects, Seq};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::input::touch::*;
+        #[path = "input/touch_catch_tests.rs"]
+        mod catch_tests;
+        #[path = "input/touch_controls_tests.rs"]
+        mod controls_tests;
+        #[path = "input/touch_drag_axis_tests.rs"]
+        mod drag_axis_tests;
+        #[path = "input/touch_fling_boost_tests.rs"]
+        mod fling_boost_tests;
+        #[path = "input/touch_hold_tests.rs"]
+        mod hold_tests;
+        #[path = "input/touch_modality_tests.rs"]
+        mod modality_tests;
+        #[path = "input/touch_multi_tests.rs"]
+        mod multi_tests;
+        #[path = "input/touch_payload_drag_tests.rs"]
+        mod payload_drag_tests;
+        #[path = "input/touch_pinch_tests.rs"]
+        mod pinch_tests;
+        #[path = "input/touch_tests.rs"]
+        mod tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod press_delay {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::input::touch::press_delay::*;
+            #[path = "input/touch/press_delay_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod raw {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            use crate::TouchEvent;
+            #[allow(unused_imports)]
+            use crate::el::PointerTelemetry;
+            #[allow(unused_imports)]
+            use crate::input::canvas_input::TouchFn;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::input::touch::raw::*;
+            #[path = "input/touch/raw_tests.rs"]
+            mod tests;
+        }
+    }
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod layout_read {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::layout_read::*;
+    #[cfg(all(feature = "text-edit", feature = "text-full"))]
+    #[path = "layout_read/field_selection_cache_tests.rs"]
+    mod field_selection_cache_tests;
+    #[path = "layout_read/tests.rs"]
+    mod tests;
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod reports {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::layout_read::reports::*;
+        #[allow(unused_imports)]
+        use std::hash::{Hash, Hasher};
+        #[path = "layout_read/fast_paths_tests.rs"]
+        mod fast_paths_tests;
+    }
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod motion {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::motion::*;
+    #[path = "motion/completion_tests.rs"]
+    mod completion_tests;
+    #[path = "motion/rest_within_tests.rs"]
+    mod rest_within_tests;
+    #[path = "motion/shape_links_tests.rs"]
+    mod shape_links_tests;
+    #[path = "motion/tabular_live_text_tests.rs"]
+    mod tabular_live_text_tests;
+    #[path = "motion/transition_opacity_motion_tests.rs"]
+    mod transition_opacity_motion_tests;
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod content_slide {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::motion::content_slide::*;
+        #[path = "motion/content_slide_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod flight_clip {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::runtime::paint::soft_edges::fade_extent;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::motion::flight_clip::*;
+        #[path = "motion/flight_clip_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod flights {
+        #[allow(unused_imports)]
+        use super::launches::{Airborne, LaunchEffect, LaunchPhase, Launched};
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::motion::flights::*;
+        #[path = "motion/flights_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod fold_hold {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::motion::fold_hold::*;
+        #[path = "motion/fold_hold_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod growth_runs {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::growth::{FoldGlide, GrowTrack};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::motion::growth_runs::*;
+        #[path = "motion/growth_runs_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod landed {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::el::motion::MotionIntent;
+        #[allow(unused_imports)]
+        use rune_motion::Intent;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::motion::landed::*;
+        #[path = "motion/landed_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod live_latch {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::motion::live_latch::*;
+        #[allow(unused_imports)]
+        use std::sync::atomic::Ordering;
+        #[path = "motion/live_latch_tests.rs"]
+        mod tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod latch {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::motion::live_latch::latch::*;
+            #[path = "motion/live_latch/latch_tests.rs"]
+            mod tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod reorder {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::motion::reorder::*;
+        #[path = "row_reorder_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod reveal_phase {
+        #[allow(unused_imports)]
+        use crate::machine::Effects;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::motion::reveal_phase::*;
+        #[path = "motion/reveal_phase_tests.rs"]
+        mod unit_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod rewind {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::motion::rewind::*;
+        #[allow(unused_imports)]
+        use std::mem::size_of;
+        #[path = "motion/rewind_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod timer_wake {
+        #[allow(unused_imports)]
+        use self::deadlines::KeyedWakeDeadline;
+        #[allow(unused_imports)]
+        use self::wall::WallWakeState;
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::motion::timer_wake::PreparedUiConsume;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::motion::timer_wake::*;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod wall {
+            #[allow(unused_imports)]
+            use crate::clock::{NS_PER_SEC, system_time_to_unix_ns, unix_ns_to_system_time};
+            #[allow(unused_imports)]
+            use crate::time::SystemTime;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::motion::timer_wake::wall::*;
+            #[allow(unused_imports)]
+            use std::time::Duration;
+            #[path = "motion/timer_wake/wall_tests.rs"]
+            mod tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod tracks {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::motion::tracks::*;
+        #[path = "motion/tracks_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod unseen_presence {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::el::Flow;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::motion::unseen_presence::*;
+        #[path = "motion/unseen_presence_tests.rs"]
+        mod tests;
+    }
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod node_lists {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::node_lists::*;
+    #[path = "node_lists_tests.rs"]
+    mod tests;
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod paint {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime_paint::runtime::paint::*;
+    #[path = "paint/grid_reshape_tests.rs"]
+    mod grid_reshape_tests;
+    #[path = "paint/rigid_snap_tests.rs"]
+    mod rigid_snap_tests;
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod bands {
+        #[allow(unused_imports)]
+        use crate::render::{Instance, KIND_SHADOW, corner_extent};
+        #[allow(unused_imports)]
+        pub use rune_runtime_paint::runtime::paint::bands::*;
+        #[path = "bands_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod blend {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::text::FontSmoothing;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::paint::blend::apron_key;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::paint::blend::glyph;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::paint::blend::icon_inst;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::paint::blend::icon_inst_filtered;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::paint::blend::premul;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::paint::blend::*;
+        #[path = "paint/blend_mode_tests.rs"]
+        mod blend_mode_tests;
+        #[path = "paint/color_matrix_tests.rs"]
+        mod color_matrix_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod build {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime_paint::runtime::paint::build::cold;
+        #[allow(unused_imports)]
+        pub use rune_runtime_paint::runtime::paint::build::*;
+        #[path = "paint/build/frame_perf_tests.rs"]
+        mod frame_perf_tests;
+        #[path = "paint/build/outline_parity_tests.rs"]
+        mod outline_parity_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod drag_preview {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            use crate::app_drag::{
+                ActiveAppDragInfo, AppDragId, DEFAULT_DRAG_PREVIEW_OPACITY, PreviewBuildFn,
+            };
+            #[allow(unused_imports)]
+            use crate::el::{El, el, text as el_text};
+            #[allow(unused_imports)]
+            use crate::runtime::commit::{flatten, inline, memo_reuse, relayout, text_layout};
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::build::drag_preview::PreparedDragPreview;
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::build::drag_preview::*;
+            #[path = "paint/build/drag_preview_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod layers {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            use crate::runtime::paint::content::clip::{rounded_contains, trim_round_mask};
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::build::layers::cold;
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::build::layers::*;
+            #[path = "paint/build/layers_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod primitives {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::build::primitives::cold;
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::build::primitives::*;
+            #[path = "paint/build/group_paint_tests.rs"]
+            mod group_paint_tests;
+            #[path = "paint/build/hover_radius_tests.rs"]
+            mod hover_radius_tests;
+            #[path = "paint/build/shadow_outside_tests.rs"]
+            mod shadow_outside_tests;
+            #[path = "paint/build/slant_tests.rs"]
+            mod slant_tests;
+            #[path = "paint/build/primitives_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod scaled {
+            #[allow(unused_imports)]
+            use super::subtree::{
+                MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, SavedNodeScratch, WalkOrder,
+                restore_node_scratch, save_node_scratch,
+            };
+            #[allow(unused_imports)]
+            use super::*;
+            #[cfg(not(feature = "media"))]
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::build::scaled::ScaledPaint;
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::build::scaled::*;
+            #[allow(unused_imports)]
+            use std::fmt;
+            #[path = "paint/build/scaled_rect_tests.rs"]
+            mod rect_tests;
+            #[path = "paint/build/scaled_screen_scale_tests.rs"]
+            mod screen_scale_tests;
+            #[path = "paint/build/scaled_tests.rs"]
+            mod tests;
+            #[path = "paint/build/scaled_w43_a_tests.rs"]
+            mod w43_a_tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod scroll_pose {
+            #[allow(unused_imports)]
+            use self::rigid::{
+                SCROLL_PIXEL_SNAP_ENV, TEST_SCROLL_PIXEL_SNAP, parse_scroll_pixel_snap_override,
+                scroll_pixel_snap_for,
+            };
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            use crate::runtime::paint::inh::quantize_px_f64;
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::build::scroll_pose::*;
+            #[path = "paint/build/scroll_pose_tests.rs"]
+            mod tests;
+            #[doc(hidden)]
+            #[path = "."]
+            pub mod rigid {
+                #[allow(unused_imports)]
+                use super::*;
+                #[allow(unused_imports)]
+                pub use rune_runtime_paint::runtime::paint::build::scroll_pose::rigid::*;
+                #[path = "paint/build/scroll_pose/rigid_atlas_tests.rs"]
+                mod atlas_tests;
+                #[path = "paint/build/scroll_pose/rigid_tests.rs"]
+                mod tests;
+            }
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod snapshot {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::build::snapshot::layers;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::paint::build::snapshot::types;
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::build::snapshot::*;
+            #[path = "paint/build/snapshot/crop_and_run_tests.rs"]
+            mod crop_and_run_tests;
+            #[path = "paint/build/snapshot/custom_text_tests.rs"]
+            mod custom_text_tests;
+            #[path = "paint/build/snapshot/dot_cycle_tests.rs"]
+            mod dot_cycle_tests;
+            #[path = "paint/build/snapshot/fill_text_bytes_tests.rs"]
+            mod fill_text_bytes_tests;
+            #[path = "paint/build/snapshot/headless_step_tests.rs"]
+            mod headless_step_tests;
+            #[path = "paint/build/snapshot/metadata_tests.rs"]
+            mod metadata_tests;
+            #[path = "paint/build/snapshot/provenance_tests.rs"]
+            mod provenance_tests;
+            #[path = "paint/build/snapshot/rtl_ime_trailing_tests.rs"]
+            mod rtl_ime_trailing_tests;
+            #[path = "paint/build/snapshot/secure_auto_size_tests.rs"]
+            mod secure_auto_size_tests;
+            #[path = "paint/build/snapshot/secure_redaction_tests.rs"]
+            mod secure_redaction_tests;
+            #[path = "paint/build/snapshot/tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod subtree {
+            #[allow(unused_imports)]
+            use super::scaled::{IsolatedScaleMode, WalkScope};
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            use crate::render::SubtreeCapture;
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::build::subtree::*;
+            #[path = "paint/build/subtree_color_filter_tests.rs"]
+            mod color_filter_tests;
+            #[path = "paint/build/subtree_tests.rs"]
+            mod tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod cache_layer {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::machine::Effects;
+        #[allow(unused_imports)]
+        pub use rune_runtime_paint::runtime::paint::cache_layer::*;
+        #[allow(unused_imports)]
+        use std::hash::{Hash, Hasher};
+        #[path = "paint/cache_layer_scope_tests.rs"]
+        mod scope_tests;
+        #[path = "paint/cache_layer_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod content {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime_paint::runtime::paint::content::shape;
+        #[allow(unused_imports)]
+        pub use rune_runtime_paint::runtime::paint::content::*;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod shape_patch {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::content::shape_patch::*;
+            #[path = "paint/content/shape_patch/dot_cycle_tests.rs"]
+            mod dot_cycle_tests;
+            #[cfg(not(target_arch = "wasm32"))]
+            #[path = "paint/content/shape_patch/gpu_tests.rs"]
+            mod gpu_tests;
+            #[path = "paint/content/shape_patch/tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod text {
+            #[allow(unused_imports)]
+            use self::opening::Opening;
+            #[allow(unused_imports)]
+            use super::{icon::IconPaint, *};
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::content::text::*;
+            #[path = "paint/content/text/outline_glide_tests.rs"]
+            mod outline_glide_tests;
+            #[path = "paint/content/text/reveal_tests.rs"]
+            mod reveal_tests;
+            #[doc(hidden)]
+            #[path = "."]
+            pub mod field {
+                #[allow(unused_imports)]
+                use super::*;
+                #[allow(unused_imports)]
+                pub use rune_runtime_paint::runtime::paint::content::text::field::*;
+                #[path = "paint/content/text/field_tests.rs"]
+                mod tests;
+            }
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod inh {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::paint::inh::*;
+        #[path = "paint/screen_box_tests.rs"]
+        mod screen_box_tests;
+        #[path = "paint/screen_scale_tests.rs"]
+        mod screen_scale_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod keep {
+        #[cfg(debug_assertions)]
+        #[allow(unused_imports)]
+        use self::copy::should_panic_on_mismatch;
+        #[allow(unused_imports)]
+        use self::layout_shift::swap_twin;
+        #[allow(unused_imports)]
+        use self::reclip::headroom_for;
+        #[allow(unused_imports)]
+        use self::reclip::{LARGE_ALLOC_BYTES, headroom_1_125};
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime_paint::runtime::paint::keep::*;
+        #[allow(unused_imports)]
+        use std::hash::{Hash, Hasher};
+        #[allow(unused_imports)]
+        use std::sync::atomic::{AtomicU32, Ordering};
+        #[path = "paint/keep_atlas_tests.rs"]
+        mod atlas_tests;
+        #[path = "paint/keep/layout_shift_tests.rs"]
+        mod layout_shift_tests;
+        #[path = "paint/keep/layout_shift_virtual_tests.rs"]
+        mod layout_shift_virtual_tests;
+        #[path = "paint/keep_modal_tests.rs"]
+        mod modal_tests;
+        #[path = "paint/keep_pixels_tests.rs"]
+        mod pixels_tests;
+        #[path = "paint/keep_raise_tests.rs"]
+        mod raise_tests;
+        #[path = "paint/keep_rebuilt_tests.rs"]
+        mod rebuilt_tests;
+        #[path = "paint/keep_scaled_tests.rs"]
+        mod scaled_tests;
+        #[path = "paint/keep/slack_text_tests.rs"]
+        mod slack_text_tests;
+        #[path = "paint/keep_tests.rs"]
+        mod tests;
+        #[path = "paint/keep_trim_tests.rs"]
+        mod trim_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod copy {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            use crate::frame::stage::PaintKeepMissReason;
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::keep::copy::*;
+            #[path = "paint/keep/copy_tests.rs"]
+            mod copy_tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod cycle {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::keep::cycle::scroll;
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::keep::cycle::*;
+            #[allow(unused_imports)]
+            use std::convert::Infallible;
+            #[path = "paint/cycle/caret_shape_tests.rs"]
+            mod caret_shape_tests;
+            #[path = "paint/cycle/dot_cycle_tests.rs"]
+            mod dot_cycle_tests;
+            #[path = "paint/cycle_fast_tests.rs"]
+            mod fast_tests;
+            #[path = "paint/cycle_tests.rs"]
+            mod tests;
+            #[doc(hidden)]
+            #[path = "."]
+            pub mod quiet {
+                #[allow(unused_imports)]
+                use super::*;
+                #[allow(unused_imports)]
+                pub use rune_runtime_paint::runtime::paint::keep::cycle::quiet::*;
+                #[path = "paint/cycle_quiet_tests.rs"]
+                mod quiet_tests;
+                #[path = "paint/cycle/unchanged_leak_tests.rs"]
+                mod unchanged_leak_tests;
+            }
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod layout_shift {
+            #[allow(unused_imports)]
+            use self::offscreen::{offscreen_node_rect_px, offscreen_still_hidden_xy};
+            #[allow(unused_imports)]
+            use self::outline::validate_outline_text_x;
+            #[allow(unused_imports)]
+            use self::slack_text::{SlackTextPatch, check_slack_text_leaf};
+            #[allow(unused_imports)]
+            use self::verify::shift_group_rect;
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            use crate::frame::stage::PaintKeepMissReason;
+            #[allow(unused_imports)]
+            use crate::runtime::paint::build::pose;
+            #[allow(unused_imports)]
+            use crate::runtime::paint::retained::keep::prev_paint_slices;
+            #[allow(unused_imports)]
+            use crate::runtime::rect::intersect;
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::keep::layout_shift::*;
+            #[path = "paint/keep/layout_shift/sticky_tests.rs"]
+            mod sticky_tests;
+            #[path = "paint/keep/layout_shift/xy_tests.rs"]
+            mod xy_tests;
+            #[doc(hidden)]
+            #[path = "."]
+            pub mod slack_text {
+                #[allow(unused_imports)]
+                use super::*;
+                #[allow(unused_imports)]
+                pub use rune_runtime_paint::runtime::paint::keep::layout_shift::slack_text::*;
+                #[path = "paint/keep/layout_shift/slack_text_bounds_tests.rs"]
+                mod slack_text_bounds_tests;
+            }
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod scan {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::keep::scan::*;
+            #[path = "paint/keep_scan_tests.rs"]
+            mod tests;
+            #[doc(hidden)]
+            #[path = "."]
+            pub mod upload_prefix {
+                #[allow(unused_imports)]
+                use super::*;
+                #[allow(unused_imports)]
+                pub use rune_runtime_paint::runtime::paint::keep::scan::upload_prefix::retained;
+                #[allow(unused_imports)]
+                pub use rune_runtime_paint::runtime::paint::keep::scan::upload_prefix::*;
+                #[path = "paint/build/upload_prefix_layers_tests.rs"]
+                mod upload_prefix_layers_tests;
+                #[path = "paint/build/upload_prefix_tests.rs"]
+                mod upload_prefix_tests;
+                #[doc(hidden)]
+                #[path = "."]
+                pub mod certify {
+                    #[allow(unused_imports)]
+                    use super::*;
+                    #[allow(unused_imports)]
+                    pub use rune_runtime_paint::runtime::paint::keep::scan::upload_prefix::certify::*;
+                    #[path = "paint/build/upload_prefix/certify_tests.rs"]
+                    mod tests;
+                }
+            }
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod shift {
+            #[allow(unused_imports)]
+            use super::reclip::{near_coord, near_rect};
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            use crate::runtime::rect::{inset_edge, union};
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::keep::shift::*;
+            #[allow(unused_imports)]
+            use std::hash::Hasher;
+            #[path = "paint/shift/contain_tests.rs"]
+            mod contain_tests;
+            #[path = "paint/shift/fling_virtual_tests.rs"]
+            mod fling_virtual_tests;
+            #[path = "paint/shift_reach_tests.rs"]
+            mod reach_tests;
+            #[path = "paint/shift_relax_tests.rs"]
+            mod relax_tests;
+            #[path = "paint/shift/replay_tests.rs"]
+            mod replay_tests;
+            #[path = "paint/shift/rigid_tests.rs"]
+            mod rigid_tests;
+            #[path = "paint/shift/rounded_tests.rs"]
+            mod rounded_tests;
+            #[path = "paint/shift_shadow_tests.rs"]
+            mod shadow_tests;
+            #[path = "paint/shift/shape_tests.rs"]
+            mod shape_tests;
+            #[path = "paint/shift_snap_tests.rs"]
+            mod snap_tests;
+            #[path = "paint/shift_tests.rs"]
+            mod tests;
+            #[path = "paint/shift_unsnapped_tests.rs"]
+            mod unsnapped_tests;
+            #[path = "paint/shift_virtual_tests.rs"]
+            mod virtual_tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod slide {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::keep::slide::*;
+            #[allow(unused_imports)]
+            use std::ops::Range;
+            #[path = "paint/slide_tests.rs"]
+            mod tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod pixel_snap {
+        #[allow(unused_imports)]
+        use self::edges::snap_with;
+        #[allow(unused_imports)]
+        use self::edges::{snap_with_shift_cap, start};
+        #[allow(unused_imports)]
+        use self::layer::{
+            IDENTITY, Layer, LayerPhase, LayerPose, LayerSnap, NO_LAYER, affine, far, reach,
+            scale_map,
+        };
+        #[allow(unused_imports)]
+        use crate::runtime::HashMap;
+        #[allow(unused_imports)]
+        use rune_motion::{NodeId, Presented, Rect};
+        #[allow(unused_imports)]
+        pub use rune_runtime_paint::runtime::paint::pixel_snap::*;
+        #[path = "paint/pixel_snap_layer_tests.rs"]
+        mod layer_tests;
+        #[path = "paint/rigid_glide_tests.rs"]
+        mod rigid_glide_tests;
+        #[path = "paint/pixel_snap/rigid_target_tests.rs"]
+        mod rigid_target_tests;
+        #[path = "paint/pixel_snap/rigid_wheel_tests.rs"]
+        mod rigid_wheel_tests;
+        #[path = "paint/pixel_snap/thin_sticky_tests.rs"]
+        mod thin_sticky_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod quads {
+        #[allow(unused_imports)]
+        use self::packed::{GLIDE_PHASE_SLOTS, StyleMap, fill_bufs, translation_delta};
+        #[allow(unused_imports)]
+        use self::packed::{
+            MAX_EXTRA_STYLES, band_pen_metrics, valid_axis_delta_for_test, x_half_dist_for_test,
+            y_half_dist_for_test,
+        };
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::text::LayoutId;
+        #[allow(unused_imports)]
+        pub use rune_runtime_paint::runtime::paint::quads::GlyphQuad;
+        #[allow(unused_imports)]
+        pub use rune_runtime_paint::runtime::paint::quads::*;
+        #[path = "paint/quads/admission_tests.rs"]
+        mod admission_tests;
+        #[path = "paint/quads_fractional_tests.rs"]
+        mod fractional_tests;
+        #[path = "paint/quads/glide_tests.rs"]
+        mod glide_tests;
+        #[path = "paint/quads/pool_tests.rs"]
+        mod pool_tests;
+        #[path = "paint/quads/probe_tests.rs"]
+        mod probe_tests;
+        #[path = "paint/quads_tests.rs"]
+        mod tests;
+        #[path = "paint/quads/window_tests.rs"]
+        mod window_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod packed {
+            #[allow(unused_imports)]
+            use super::{CachedQuads, QuadMeta};
+            #[allow(unused_imports)]
+            use crate::render::{Instance, KIND_GLYPH};
+            #[allow(unused_imports)]
+            use crate::runtime::HashMap;
+            #[allow(unused_imports)]
+            use crate::runtime::paint::keep::cycle::CyclePaint;
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::quads::packed::*;
+            #[path = "paint/quads/packed_tests.rs"]
+            mod emit_fast_path_tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod retained {
+        #[allow(unused_imports)]
+        use super::content::clip::trim_round_mask;
+        #[allow(unused_imports)]
+        use crate::present::{
+            CapturedLayer, LayerTraits, OpenRetainedCapture, PresentBridge, PresentRect,
+            RetainedLayerContent, RetainedTargetBinding, TargetId, instances_bytes_eq,
+        };
+        #[allow(unused_imports)]
+        use crate::runtime::RuntimeCore;
+        #[allow(unused_imports)]
+        use crate::runtime::rect::intersect;
+        #[allow(unused_imports)]
+        use rune_paint::{Kind, NO_CLIP};
+        #[allow(unused_imports)]
+        pub use rune_runtime_paint::runtime::paint::retained::*;
+        #[allow(unused_imports)]
+        use std::sync::Arc;
+        #[path = "paint/retained/auto_pose_tests.rs"]
+        mod auto_pose_tests;
+        #[path = "paint/retained/chrome_tests.rs"]
+        mod chrome_tests;
+        #[path = "paint/retained/coverage_tests.rs"]
+        mod coverage_tests;
+        #[path = "paint/retained/keep_tests.rs"]
+        mod keep_tests;
+        #[path = "paint/retained/pose_focus_hold_tests.rs"]
+        mod pose_focus_hold_tests;
+        #[path = "paint/retained/side_table_tests.rs"]
+        mod side_table_tests;
+        #[path = "paint/retained/sticky_pose_tests.rs"]
+        mod sticky_pose_tests;
+        #[path = "paint/retained/timeline_pose_tests.rs"]
+        mod timeline_pose_tests;
+        #[cfg(not(target_arch = "wasm32"))]
+        #[path = "paint/retained/virtual_pose_gpu_tests.rs"]
+        mod virtual_pose_gpu_tests;
+        #[path = "paint/retained/virtual_pose_tests.rs"]
+        mod virtual_pose_tests;
+        #[path = "paint/retained/wheel_pose_tests.rs"]
+        mod wheel_pose_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod fallback {
+            #[allow(unused_imports)]
+            use crate::present::{
+                CapturedLayer, FallbackReason, LayerTraits, MAX_OVERLAY_OCCLUDERS,
+                OpenRetainedCapture, PresentRect, intersect_instance_clip,
+            };
+            #[allow(unused_imports)]
+            use crate::runtime::RuntimeCore;
+            #[allow(unused_imports)]
+            use crate::runtime::paint::pixel_snap;
+            #[allow(unused_imports)]
+            use rune_paint::{Blend, ClipCurve, Instance, Kind, LayerSpec};
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::retained::fallback::*;
+            #[doc(hidden)]
+            #[path = "."]
+            pub mod traits {
+                #[allow(unused_imports)]
+                use crate::present::LayerTraits;
+                #[allow(unused_imports)]
+                use crate::runtime::RuntimeCore;
+                #[allow(unused_imports)]
+                use crate::runtime::paint::retained::RetainedOpenArgs;
+                #[allow(unused_imports)]
+                use crate::runtime::paint::retained::virtual_window::{
+                    has_blocking_viewport_root_observer, has_non_visible_rows_observer,
+                };
+                #[allow(unused_imports)]
+                use rune_motion::NodeId;
+                #[allow(unused_imports)]
+                pub use rune_runtime_paint::runtime::paint::retained::fallback::traits::*;
+                #[path = "paint/retained/fallback/traits_tests.rs"]
+                mod tests;
+            }
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod wheel_pose {
+            #[allow(unused_imports)]
+            use crate::present::{
+                ArmedPoseLayer, PoseRejectReason, PresentBridge, PropertyUpdate, RetainedLayerId,
+            };
+            #[allow(unused_imports)]
+            use crate::runtime::scroll_mode::ScrollMode;
+            #[allow(unused_imports)]
+            use crate::runtime::scroll_nudge::Nudge;
+            #[allow(unused_imports)]
+            use crate::runtime::scroll_touch::TouchScroll;
+            #[allow(unused_imports)]
+            use crate::runtime::{AnimSource, RuntimeCore, XMotion, scroll_wheel};
+            #[allow(unused_imports)]
+            use rune_motion::{NodeId, Vec2};
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::retained::wheel_pose::*;
+            #[path = "paint/retained/wheel_pose/tests.rs"]
+            mod tests;
+            #[path = "paint/retained/wheel_pose/visible_slide_tests.rs"]
+            mod visible_slide_tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod shadow {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::runtime::tracks as motion_tracks;
+        #[allow(unused_imports)]
+        pub use rune_runtime_paint::runtime::paint::shadow::*;
+        #[path = "paint/shadow_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod shape {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime_paint::runtime::paint::shape::*;
+        #[path = "paint/shape_active_splice_isolation_tests.rs"]
+        mod active_splice_isolation_tests;
+        #[path = "paint/shape_active_splice_tests.rs"]
+        mod active_splice_tests;
+        #[path = "paint/shape/diagram_tests.rs"]
+        mod diagram_tests;
+        #[path = "paint/shape/fill_parity_tests.rs"]
+        mod fill_parity_tests;
+        #[path = "paint/shape_live_tests.rs"]
+        mod live_tests;
+        #[path = "paint/shape_rev_tests.rs"]
+        mod rev_tests;
+        #[path = "paint/shape/rotate_box_tests.rs"]
+        mod rotate_box_tests;
+        #[path = "paint/shape/stroke_tests.rs"]
+        mod stroke_tests;
+        #[path = "paint/shape_tests.rs"]
+        mod tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod dashed {
+            #[allow(unused_imports)]
+            use super::stroke::with_paint_stroke_scratch;
+            #[allow(unused_imports)]
+            use crate::render::{Instance, KIND_SEGMENT};
+            #[allow(unused_imports)]
+            use crate::runtime::paint::pixel_snap;
+            #[allow(unused_imports)]
+            use crate::shape::{LineCap, StrokeStyle};
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::shape::dashed::*;
+            #[path = "paint/shape/dashed_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod gradient {
+            #[allow(unused_imports)]
+            use self::mesh::{emit_solid_mesh, push_linear, push_radial};
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            use crate::shape::{Gradient, GradientKind};
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::shape::gradient::*;
+            #[allow(unused_imports)]
+            use std::cell::{RefCell, RefMut};
+            #[path = "paint/shape/gradient_parity_tests.rs"]
+            mod parity_tests;
+            #[path = "paint/shape/gradient_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod stroke {
+            #[allow(unused_imports)]
+            use crate::render::Instance;
+            #[allow(unused_imports)]
+            use crate::runtime::paint::pixel_snap;
+            #[allow(unused_imports)]
+            use crate::shape::{LineCap, LineJoin, StrokeStyle};
+            #[allow(unused_imports)]
+            pub use rune_runtime_paint::runtime::paint::shape::stroke::*;
+            #[allow(unused_imports)]
+            use std::cell::{RefCell, RefMut};
+            #[allow(unused_imports)]
+            use std::hash::{Hash, Hasher};
+            #[path = "paint/shape/stroke_fast_tests.rs"]
+            mod fast_tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod soft_edges {
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::paint::soft_edges::*;
+        #[path = "paint/soft_edges_layer_tests.rs"]
+        mod layer_tests;
+        #[path = "paint/soft_edges_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod state {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::paint::state::*;
+        #[path = "paint/state_tests.rs"]
+        mod tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod layer_order {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::paint::state::layer_order::*;
+            #[path = "paint/state/layer_order_tests.rs"]
+            mod tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod tracks {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::paint::tracks::*;
+        #[path = "live_colors_tests.rs"]
+        mod live_colors_tests;
+        #[path = "paint_tracks_tests.rs"]
+        mod tests;
+    }
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod panic_recovery {
+    #[allow(unused_imports)]
+    use super::{Action, AppDriver, CommitWhy, Env, RuntimeCore, selectable};
+    #[allow(unused_imports)]
+    use crate::color::{Color, oklch, oklcha};
+    #[allow(unused_imports)]
+    use crate::el::{El, Tx, TxHandler, col, el, row, text};
+    #[allow(unused_imports)]
+    use crate::machine::Effects;
+    #[allow(unused_imports)]
+    use crate::tok::TextStyle;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::panic_recovery::*;
+    #[allow(unused_imports)]
+    use std::any::Any;
+    #[allow(unused_imports)]
+    use std::fmt::{self, Write as _};
+    #[allow(unused_imports)]
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    #[path = "panic_recovery/teardown_tests.rs"]
+    mod teardown_tests;
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod pick {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::pick::*;
+    #[path = "pick_tests.rs"]
+    mod tests;
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod rect {
+    #[allow(unused_imports)]
+    use crate::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::rect::*;
+    #[path = "rect/tests.rs"]
+    mod tests;
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod rest {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    use rune_core::rest_hooks::{run_thread_rest_hooks, run_thread_trim_hooks};
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::rest::*;
+    #[path = "rest_cold_trim_tests.rs"]
+    mod cold_trim_tests;
+    #[cfg(not(target_arch = "wasm32"))]
+    #[path = "rest_glyph_trim_tests.rs"]
+    mod glyph_trim_tests;
+    #[path = "rest/paragraph_trim_tests.rs"]
+    mod paragraph_trim_tests;
+    #[path = "rest_tests.rs"]
+    mod tests;
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod companion {
+        #[allow(unused_imports)]
+        use super::super::commit_generation;
+        #[allow(unused_imports)]
+        use rune_core::fx::{FxHashMap, FxHashSet};
+        #[allow(unused_imports)]
+        use rune_core::rest_hooks::register_thread_trim_hook;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::rest::companion::*;
+        #[allow(unused_imports)]
+        use std::cell::RefCell;
+        #[path = "rest/companion_tests.rs"]
+        mod tests;
+    }
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod scroll {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::scroll::anchor;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::scroll::*;
+    #[path = "scroll/end_padding_tests.rs"]
+    mod end_padding_tests;
+    #[path = "scroll/overscroll_tests.rs"]
+    mod overscroll_tests;
+    #[path = "scroll/touch_bounce_tests.rs"]
+    mod touch_bounce_tests;
+    #[path = "scroll/touch_coast_tests.rs"]
+    mod touch_coast_tests;
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod bottom {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::bottom::*;
+        #[path = "scroll/tail_gap_tests.rs"]
+        mod tail_gap_tests;
+        #[path = "scroll/bottom_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod drag_edge {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::el::DragAutoScroll;
+        #[allow(unused_imports)]
+        use crate::machine::{Attempt, Effects, Seq};
+        #[allow(unused_imports)]
+        use crate::runtime::edge_pump;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::drag_edge::*;
+        #[path = "scroll/drag_edge_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod drawn {
+        #[allow(unused_imports)]
+        use self::reflow::{
+            ReflowContext, add_phase_px, apply_reflow, match_pinned_reflow, scaled_ulp_tol_px,
+        };
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::drawn::*;
+        #[path = "scroll/snap_phase_glyph_tests.rs"]
+        mod snap_phase_glyph_tests;
+        #[path = "scroll/snap_phase_matrix_tests.rs"]
+        mod snap_phase_matrix_tests;
+        #[path = "scroll/snap_phase_tests.rs"]
+        mod snap_phase_tests;
+        #[path = "scroll/virtual_window_origin_tests.rs"]
+        mod virtual_window_origin_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod edge {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::edge::reveal;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::edge::*;
+        #[path = "scroll/edge/beside_tests.rs"]
+        mod beside_tests;
+        #[path = "scroll/edge_sticky_paint_tests.rs"]
+        mod sticky_paint_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod fling {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::fling::*;
+        #[path = "scroll/fling_decel_tests.rs"]
+        mod decel_tests;
+        #[path = "scroll/fling_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod mode {
+        #[allow(unused_imports)]
+        use self::writes::note as note_write;
+        #[allow(unused_imports)]
+        use super::scroll_wheel::WheelEase;
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::machine::Effects;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::mode::*;
+        #[path = "scroll/mode_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod nudge {
+        #[allow(unused_imports)]
+        use crate::machine::{Attempt, Effects, Seq};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::nudge::*;
+        #[path = "scroll/nudge_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod offset {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::runtime::scroll_mode::{self as mode, Event as ModeEvent};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::offset::*;
+        #[path = "scroll/offset_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod requests {
+        #[allow(unused_imports)]
+        use super::sticky::{Hold, Keep, Reveal};
+        #[allow(unused_imports)]
+        use super::{
+            AppDriver, Commit, HashMap, NodeId, RuntimeCore, ScrollKeyAnchor, ScrollRequest,
+            ScrollState, Tx, element_path, scroll_x,
+        };
+        #[allow(unused_imports)]
+        use crate::machine::{Attempt, Effects};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::requests::*;
+        #[path = "scroll/requests_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod reveal {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::el::virtual_list::VirtualList;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::reveal::*;
+        #[path = "scroll/reveal_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod snap {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::el::{Flow, ScrollSnapAlign, ScrollSnapSpec, ScrollSnapStop, ScrollSnapType};
+        #[allow(unused_imports)]
+        use crate::runtime::scroll_touch::{TouchHold, TouchScroll};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::snap::*;
+        #[path = "scroll/snap_covering_tests.rs"]
+        mod covering_tests;
+        #[path = "scroll/snap_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod sticky {
+        #[allow(unused_imports)]
+        use self::virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::el::StickyEdge;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::sticky::*;
+        #[path = "scroll/sticky_tests.rs"]
+        mod tests;
+        #[path = "scroll/sticky_virtual_tests.rs"]
+        mod virtual_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod index {
+            #[allow(unused_imports)]
+            use super::super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::scroll::sticky::index::*;
+            #[path = "scroll/sticky/index_tests.rs"]
+            mod tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod stop {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::stop::*;
+        #[path = "scroll/stop_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod touch {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::machine::Effects;
+        #[allow(unused_imports)]
+        use crate::runtime::scroll_mode::{self as mode, Event as ModeEvent};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::touch::*;
+        #[path = "scroll/touch_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod trackpad {
+        #[allow(unused_imports)]
+        use super::scroll_touch::{RUBBER_COEFF, RUBBER_DIM};
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::machine::{Attempt, Effects};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::trackpad::*;
+        #[path = "scroll/trackpad_host_tests.rs"]
+        mod host_tests;
+        #[path = "scroll/trackpad_tests.rs"]
+        mod tests;
+        #[path = "scroll/trackpad_velocity_tests.rs"]
+        mod velocity_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod watch {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::machine::Effects;
+        #[allow(unused_imports)]
+        use crate::runtime::scroll_mode::{self, Event as ModeEvent};
+        #[allow(unused_imports)]
+        use rune_el::runtime::scroll_watch::SCROLL_WATCH_STATE;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::watch::scroll_watch_state;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::watch::*;
+        #[path = "scroll/watch_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod wheel {
+        #[allow(unused_imports)]
+        use rune_motion::{CubicBezier, Spring};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::wheel::*;
+        #[path = "scroll/wheel_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod x {
+        #[allow(unused_imports)]
+        use self::lock::{
+            GestureKind, MOMENTUM_GAP, PHASED_IDLE, WHEEL_IDLE, WheelPhase, WheelRun,
+        };
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::machine::Attempt;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::x::SHIFT_TURNS_WHEEL;
+        #[cfg(target_os = "windows")]
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::x::invalidate_windows_wheel_spi_cache;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::x::wheel_delta;
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::x::wheel_delta_routed;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::scroll::x::*;
+        #[path = "scroll/x_tests.rs"]
+        mod tests;
+    }
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod selection {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::selection::*;
+    #[path = "selection/caret_style_tests.rs"]
+    mod caret_style_tests;
+    #[path = "selection/conceal_tests.rs"]
+    mod conceal_tests;
+    #[path = "selection/hover_offset_tests.rs"]
+    mod hover_offset_tests;
+    #[path = "selection/overlap_tests.rs"]
+    mod overlap_tests;
+    #[path = "selection/replace_tests.rs"]
+    mod replace_tests;
+    #[path = "selection/selection_extend_tests.rs"]
+    mod selection_extend_tests;
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod blink {
+        #[allow(unused_imports)]
+        use crate::NodeId;
+        #[allow(unused_imports)]
+        use crate::platform::caret_blink::CaretBlinkTiming;
+        #[allow(unused_imports)]
+        use rune_core::machine::{Attempt, Effects, Seq};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::selection::blink::*;
+        #[allow(unused_imports)]
+        use std::hash::{Hash, Hasher};
+        #[path = "selection/blink_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod caret {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::selection::caret::*;
+        #[path = "selection/focus_caret_tests.rs"]
+        mod focus_tests;
+        #[path = "selection/caret/reflow_tests.rs"]
+        mod reflow_tests;
+        #[path = "selection/caret_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod click {
+        #[allow(unused_imports)]
+        use super::selectable::Unit;
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::selection::click::*;
+        #[allow(unused_imports)]
+        use std::collections::VecDeque;
+        #[path = "selection/input_press_tests.rs"]
+        mod input_press_tests;
+        #[path = "input_click_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod drag {
+        #[allow(unused_imports)]
+        use super::click::{hit, unit_at};
+        #[allow(unused_imports)]
+        use super::selectable::Unit;
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::selection::drag::*;
+        #[path = "selection/drag_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod field_lines {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::selection::field_lines::*;
+        #[path = "selection/deferred_line_tests.rs"]
+        mod deferred_line_tests;
+        #[path = "selection/input_caret_motion_tests.rs"]
+        mod input_caret_motion_tests;
+        #[path = "selection/input_visual_line_tests.rs"]
+        mod input_visual_line_tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod highlight_reads {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::selection::highlight_reads::types;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::selection::highlight_reads::*;
+        #[path = "selection/highlight_reads_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod host {
+        #[allow(unused_imports)]
+        use crate::runtime::RuntimeCore;
+        #[allow(unused_imports)]
+        use crate::runtime::selectable::{phase, virtual_selection};
+        #[allow(unused_imports)]
+        use crate::runtime::selection::touch_ui::HandleDrag;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::selection::host::*;
+        #[allow(unused_imports)]
+        use std::cmp::Ordering;
+        #[path = "selection/host/tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod image_menu {
+        #[allow(unused_imports)]
+        use super::link_menu::ImageMenuTarget;
+        #[allow(unused_imports)]
+        use super::link_menu::{ContextMenuTarget, build_context_menu};
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::selection::image_menu::*;
+        #[cfg(not(target_arch = "wasm32"))]
+        #[allow(unused_imports)]
+        use std::path::Path;
+        #[allow(unused_imports)]
+        use std::path::PathBuf;
+        #[path = "selection/image_menu_tests.rs"]
+        mod tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod file_name {
+            #[allow(unused_imports)]
+            use super::SaveSource;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::selection::image_menu::file_name::*;
+            #[path = "selection/image_menu/file_name_tests.rs"]
+            mod tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod link_menu {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::el::{TextFlags, TextSpec};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::selection::link_menu::*;
+        #[path = "selection/link_menu_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod links {
+        #[allow(unused_imports)]
+        use super::link_decos::{boxes, take_link_deco_visits, take_link_line_end_visits};
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::text::LinkPaint;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::selection::links::count_span_box_queries;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::selection::links::*;
+        #[path = "selection/link_focus_tests.rs"]
+        mod link_focus_tests;
+        #[path = "selection/link_hover_tests.rs"]
+        mod link_hover_tests;
+        #[path = "selection/link_rect_tests.rs"]
+        mod link_rect_tests;
+        #[path = "selection/pill_hit_tests.rs"]
+        mod pill_hit_tests;
+        #[path = "selection/links_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod lookup {
+        #[allow(unused_imports)]
+        use super::selectable::Unit;
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::selection::lookup::*;
+        #[path = "selection/lookup_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod menu {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::selection::menu::*;
+        #[path = "selection/menu_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod selectable {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::selection::selectable::*;
+        #[allow(unused_imports)]
+        use std::ops::Range;
+        #[path = "selection/selectable_tests.rs"]
+        mod tests;
+        #[path = "virtual_document_copy_tests.rs"]
+        mod virtual_document_copy_tests;
+        #[path = "virtual_selection_tests.rs"]
+        mod virtual_selection_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod caret_browse {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            use crate::edit::CaretMove;
+            #[allow(unused_imports)]
+            use crate::runtime::selectable::phase;
+            #[allow(unused_imports)]
+            use crate::runtime::selectable::virtual_selection::EndRef;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::selection::selectable::caret_browse::*;
+            #[path = "selection/caret_browse/row_stops_tests.rs"]
+            mod row_stops_tests;
+            #[path = "selection/caret_browse/tests.rs"]
+            mod tests;
+            #[path = "selection/caret_browse/virtual_tests.rs"]
+            mod virtual_tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod copy_html {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::selection::selectable::copy_html::*;
+            #[allow(unused_imports)]
+            use std::cmp::Reverse;
+            #[allow(unused_imports)]
+            use std::collections::{BTreeSet, BinaryHeap};
+            #[allow(unused_imports)]
+            use std::fmt::Write;
+            #[path = "selection/readonly_input_group_tests.rs"]
+            mod readonly_input_group_tests;
+            #[path = "selection/copy_html_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod edge_scroll {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            use crate::machine::{Attempt, Effects, Seq};
+            #[allow(unused_imports)]
+            use crate::runtime::edge_pump;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::selection::selectable::edge_scroll::*;
+            #[path = "selection/edge_scroll_tests.rs"]
+            mod tests;
+            #[path = "selection/edge_scroll_x_tests.rs"]
+            mod x_tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod freeze {
+            #[allow(unused_imports)]
+            use super::phase::Phase;
+            #[allow(unused_imports)]
+            use super::same_keyed_path;
+            #[allow(unused_imports)]
+            use super::virtual_selection::{EndRef, OffscreenText};
+            #[allow(unused_imports)]
+            use crate::cold::SharedBox;
+            #[allow(unused_imports)]
+            use crate::el::{El, ElFlags, TextSpec};
+            #[allow(unused_imports)]
+            use crate::runtime::types::LivePlaceholder;
+            #[allow(unused_imports)]
+            use crate::runtime::{Node, RuntimeCore};
+            #[allow(unused_imports)]
+            use rune_core::fx::FxHashMap;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::selection::selectable::freeze::*;
+            #[allow(unused_imports)]
+            use std::cell::Cell;
+            #[path = "selection/freeze_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod selection_toolbar {
+            #[allow(unused_imports)]
+            use super::*;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::selection::selectable::selection_toolbar::*;
+            #[path = "selection/group_drag_tests.rs"]
+            mod group_drag_tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod virtual_selection {
+            #[allow(unused_imports)]
+            use super::phase::{self, Far, Selection};
+            #[allow(unused_imports)]
+            use super::{SelectedText, kept, same_keyed_path, trim_uncopied};
+            #[allow(unused_imports)]
+            use crate::runtime::RuntimeCore;
+            #[allow(unused_imports)]
+            pub use rune_runtime::runtime::selection::selectable::virtual_selection::*;
+            #[allow(unused_imports)]
+            use std::hash::{Hash, Hasher};
+            #[allow(unused_imports)]
+            use std::ops::Range;
+            #[path = "virtual_list/dependency_tests.rs"]
+            mod dependency_tests;
+            #[path = "virtual_list/multi_selection_tests.rs"]
+            mod multi_selection_tests;
+            #[doc(hidden)]
+            #[path = "."]
+            pub mod pins {
+                #[allow(unused_imports)]
+                use crate::*;
+                #[allow(unused_imports)]
+                pub use rune_runtime::runtime::selection::selectable::virtual_selection::pins::*;
+                #[path = "virtual_list/pins_tests.rs"]
+                mod tests;
+            }
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod touch_ui {
+        #[allow(unused_imports)]
+        use super::selectable::virtual_selection::EndRef;
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::runtime::turn::Turn;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::selection::touch_ui::drag;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::selection::touch_ui::*;
+        #[path = "selection/touch_ui/cx_tx_tests.rs"]
+        mod cx_tx_tests;
+        #[path = "selection/touch_ui/drag_tests.rs"]
+        mod drag_tests;
+        #[path = "selection/touch_ui_tests.rs"]
+        mod tests;
+    }
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod shared_state {
+    #[allow(unused_imports)]
+    use super::api::TurnScope;
+    #[allow(unused_imports)]
+    use super::{AppDriver, AppRefMut, KeyEvent, Runtime, RuntimeCore, RuntimeHooks, Tx, Waker};
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::shared_state::*;
+    #[allow(unused_imports)]
+    use std::any::Any;
+    #[allow(unused_imports)]
+    use std::cell::{Cell, Ref, RefCell, RefMut};
+    #[allow(unused_imports)]
+    use std::num::NonZeroU64;
+    #[allow(unused_imports)]
+    use std::rc::{Rc, Weak};
+    #[path = "shared_state/tests.rs"]
+    mod tests;
+    #[path = "shared_state/turn_scope_tests.rs"]
+    mod turn_scope_tests;
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod text_fill {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime_paint::runtime::text_fill::*;
+    #[path = "text_fill_editor_jump_tests.rs"]
+    mod editor_jump_tests;
+    #[path = "text_fill_evict_tests.rs"]
+    mod evict_tests;
+    #[path = "text_retire_tests.rs"]
+    mod retire_tests;
+    #[path = "text_fill_tests.rs"]
+    mod tests;
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod turn {
+    #[allow(unused_imports)]
+    use self::perspective::resolve_perspective_turn;
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    use crate::el::Visual;
+    #[allow(unused_imports)]
+    use crate::render::{
+        LayerTransform, affine_bounds, homography_bounds_f64, homography_jacobian_2x2,
+        invert_affine_2x3, invert_homography_3x3, mul_homography_3x3, perspective_bounds,
+        unturn_point_2x3, unturn_point_3x3,
+    };
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::turn::*;
+    #[path = "paint/build/affine_tests.rs"]
+    mod affine_tests;
+    #[path = "paint/build/perspective_3d_tests.rs"]
+    mod perspective_3d_tests;
+    #[path = "paint/build/perspective_tests.rs"]
+    mod perspective_tests;
+    #[path = "paint/build/presence_scale_tests.rs"]
+    mod presence_scale_tests;
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod types {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::types::AnimSource;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::types::FrameStats;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::types::Node;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::types::TitlebarAction;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::types::*;
+    #[path = "width_hold_tests.rs"]
+    mod width_hold_tests;
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod flags {
+        #[allow(unused_imports)]
+        use super::RowLayout;
+        #[allow(unused_imports)]
+        use crate::OptionAsAlt;
+        #[allow(unused_imports)]
+        use crate::el::{Flow, Pin};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::types::flags::*;
+        #[path = "types/flags_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod node_pack {
+        #[allow(unused_imports)]
+        use self::pool::{alloc_extra_box, recycle_extra_box};
+        #[allow(unused_imports)]
+        use crate::el::TextSpec;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::types::node_pack::*;
+        #[allow(unused_imports)]
+        use std::ops::Deref;
+        #[path = "types/node_pack"]
+        mod path_tests_wrap {
+            #[allow(unused_imports)]
+            use crate::*;
+            #[allow(unused_imports)]
+            use rune_el::runtime::node_pack::path::*;
+            #[allow(unused_imports)]
+            use std::rc::Rc;
+            mod path_tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod tree_state {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::types::tree_state::*;
+        #[path = "types/tree_state/arena_tests.rs"]
+        mod arena_tests;
+    }
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod virtual_items {
+    #[allow(unused_imports)]
+    use self::fill::{Fill, FillEffect, FillEvent};
+    #[allow(unused_imports)]
+    use crate::El;
+    #[allow(unused_imports)]
+    use crate::el::ElFlags;
+    #[allow(unused_imports)]
+    use crate::runtime::commit::path::{decode_key_segment, node_path};
+    #[allow(unused_imports)]
+    use crate::runtime::{HashMap, HashSet, Node};
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::virtual_items::*;
+    #[allow(unused_imports)]
+    use std::rc::Rc;
+    #[allow(unused_imports)]
+    use std::sync::Arc;
+    #[path = "virtual_items/tests.rs"]
+    mod tests;
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod fill {
+        #[allow(unused_imports)]
+        use crate::machine::{Attempt, Effects, Seq};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::virtual_items::fill::*;
+        #[path = "virtual_items/fill_tests.rs"]
+        mod fill_tests;
+    }
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod virtual_list {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::virtual_list::*;
+    #[path = "virtual_list/fill_resume_tests.rs"]
+    mod fill_resume_tests;
+    #[path = "virtual_list/live_tail_tests.rs"]
+    mod live_tail_tests;
+    #[path = "virtual_list/visible_jump_tests.rs"]
+    mod visible_jump_tests;
+    #[path = "virtual_list/visible_rows_tests.rs"]
+    mod visible_rows_tests;
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod fill {
+        #[allow(unused_imports)]
+        use crate::machine::{Attempt, Effects, Seq};
+        #[allow(unused_imports)]
+        pub use rune_runtime::runtime::virtual_list::fill::*;
+        #[path = "virtual_list/fill_tests.rs"]
+        mod tests;
+    }
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod visible {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::visible::*;
+    #[path = "visible_tests.rs"]
+    mod tests;
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod web {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime_a11y::runtime::web::*;
+    #[path = "web/test_fixtures.rs"]
+    mod test_fixtures;
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod a11y {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::a11y::roles;
+        #[allow(unused_imports)]
+        pub use rune_runtime_a11y::runtime::web::a11y::*;
+        #[allow(unused_imports)]
+        use rune_json::Value;
+        #[path = "web/a11y/automation_tests.rs"]
+        mod automation_tests;
+        #[path = "web/a11y/dpr_scroll_tests.rs"]
+        mod dpr_scroll_tests;
+        #[path = "web/a11y/field_labels_tests.rs"]
+        mod field_labels_tests;
+        #[path = "web/a11y/focus_tests.rs"]
+        mod focus_tests;
+        #[path = "web/a11y/lang_tests.rs"]
+        mod lang_tests;
+        #[path = "web/a11y/link_tests.rs"]
+        mod link_tests;
+        #[path = "web/a11y/mirror_tests.rs"]
+        mod mirror_tests;
+        #[path = "web/a11y/positioned_tests.rs"]
+        mod positioned_tests;
+        #[path = "web/a11y/role_none_tests.rs"]
+        mod role_none_tests;
+        #[path = "web/a11y/test_id_tests.rs"]
+        mod test_id_tests;
+        #[path = "web/a11y_tests.rs"]
+        mod tests;
+        #[path = "web/a11y/text_transform_tests.rs"]
+        mod text_transform_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod patch {
+            #[allow(unused_imports)]
+            use super::A11yItem;
+            #[allow(unused_imports)]
+            use super::round1;
+            #[allow(unused_imports)]
+            use crate::runtime::HashMap;
+            #[allow(unused_imports)]
+            pub use rune_runtime_a11y::runtime::web::a11y::patch::*;
+            #[allow(unused_imports)]
+            use rune_json::{Value, json};
+            #[allow(unused_imports)]
+            use std::borrow::Cow;
+            #[allow(unused_imports)]
+            use std::rc::Rc;
+            #[path = "web/a11y/patch_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod schedule {
+            #[allow(unused_imports)]
+            use crate::machine::{Attempt, Effects, Seq};
+            #[allow(unused_imports)]
+            use crate::time::Instant;
+            #[allow(unused_imports)]
+            pub use rune_runtime_a11y::runtime::web::a11y::schedule::*;
+            #[allow(unused_imports)]
+            use std::time::Duration;
+            #[path = "web/a11y/schedule_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod tree {
+            #[allow(unused_imports)]
+            use super::text::{
+                Inline, inset_rect, join_inline, merge_flow, positioned_runs, text_runs,
+            };
+            #[allow(unused_imports)]
+            use super::{
+                A11yFont, A11yItem, align_name, clean_slice, family_name, patch, round1,
+                text_transform_name,
+            };
+            #[allow(unused_imports)]
+            use crate::a11y::roles;
+            #[allow(unused_imports)]
+            use crate::el::{Align, Flow, ScrollAxes};
+            #[allow(unused_imports)]
+            use crate::runtime::{RuntimeCore, text_height, text_y};
+            #[allow(unused_imports)]
+            use crate::text::Language;
+            #[allow(unused_imports)]
+            pub use rune_runtime_a11y::runtime::web::a11y::tree::*;
+            #[doc(hidden)]
+            #[path = "."]
+            pub mod cache {
+                #[allow(unused_imports)]
+                use self::buf::MirrorWalkStats;
+                #[allow(unused_imports)]
+                use self::buf::{
+                    CachedWebNode, F_DYNAMIC, F_EVAL_MASK, F_FLOW_WORD, F_HAS_RELATION,
+                    F_INLINE_CANDIDATE, F_MERGED_INTO_PREV, F_NON_CONTIG, F_SCROLLER,
+                    F_SUBTREE_GONE, F_VIRTUAL, F_VIRTUAL_LIST, GlobalStamp, INH_IN_CONTROL,
+                    INH_PAGE_SELECT, NONE, OpenRec, WebInh, covers_all_unchanged, opt_to_u32,
+                    push_reused_span, sum_shifts, u32_to_opt,
+                };
+                #[allow(unused_imports)]
+                use self::eval::{EvalEnv, stamp_buf_meta};
+                #[allow(unused_imports)]
+                use self::scroll::try_sync_scroll_only;
+                #[allow(unused_imports)]
+                use self::skip::{
+                    SkipCtx, SkipVerdict, can_scan_unclaimed_gaps, find_preorder_end,
+                    match_old_index, try_skip_sibling_run, try_skip_subtree,
+                };
+                #[allow(unused_imports)]
+                use self::stage::{
+                    StagedSink, close_web_node, commit_skipped_sibling_run, commit_skipped_subtree,
+                    parents_match,
+                };
+                #[allow(unused_imports)]
+                use super::super::sync::is_spatial_prop;
+                #[allow(unused_imports)]
+                use crate::present::PresentBridge;
+                #[allow(unused_imports)]
+                use crate::runtime::memo_reuse::A11yReusedSpan;
+                #[allow(unused_imports)]
+                use crate::runtime::{AnimSource, RuntimeCore};
+                #[allow(unused_imports)]
+                pub use rune_runtime_a11y::runtime::web::a11y::tree::cache::*;
+                #[path = "web/a11y/tree/cache_skip_tests.rs"]
+                mod skip_tests;
+                #[path = "web/a11y/tree/cache_tests.rs"]
+                mod tests;
+            }
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod export {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::a11y::roles;
+        #[allow(unused_imports)]
+        use crate::runtime::web_a11y::anchor_id;
+        #[allow(unused_imports)]
+        pub use rune_runtime_a11y::runtime::web::export::*;
+        #[allow(unused_imports)]
+        use std::borrow::Cow;
+        #[allow(unused_imports)]
+        use std::fmt::Write;
+        #[path = "web/export/tests.rs"]
+        mod tests;
+        #[path = "web/export/window_tests.rs"]
+        mod window_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod page {
+            #[allow(unused_imports)]
+            use super::ExportNode;
+            #[allow(unused_imports)]
+            use rune_core::fx::{FxHashMap, FxHashSet};
+            #[allow(unused_imports)]
+            pub use rune_runtime_a11y::runtime::web::export::page::*;
+            #[allow(unused_imports)]
+            use std::borrow::Cow;
+            #[allow(unused_imports)]
+            use std::fmt::Write;
+            #[path = "web/export/page_tests.rs"]
+            mod tests;
+        }
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod snapshot {
+            #[allow(unused_imports)]
+            use super::{css, page_with_limit};
+            #[allow(unused_imports)]
+            use crate::runtime::RuntimeCore;
+            #[allow(unused_imports)]
+            pub use rune_runtime_a11y::runtime::web::export::snapshot::*;
+            #[path = "web/export/snapshot_tests.rs"]
+            mod tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod page {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime_a11y::runtime::web::page::*;
+        #[path = "web/page_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod runtime {
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        pub use rune_runtime_a11y::runtime::web::runtime::*;
+        #[path = "web/ime_tests.rs"]
+        mod ime_tests;
+        #[path = "web/mobile_input_tests.rs"]
+        mod mobile_input_tests;
+        #[path = "web/runtime_tests.rs"]
+        mod tests;
+    }
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod window_requests {
+    #[allow(unused_imports)]
+    use self::presentation::FitHold;
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::window_requests::HostState;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::window_requests::*;
+    #[path = "window_requests_tests.rs"]
+    mod tests;
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "runtime"]
+pub mod zoom {
+    #[allow(unused_imports)]
+    use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::zoom::*;
+    #[path = "zoom_tests.rs"]
+    mod tests;
+}

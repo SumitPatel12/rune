@@ -6,11 +6,13 @@
 fn main() {}
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 fn main() {
+    // Work after `run` returns below: the process tears down in order rather than ending at once.
+    rune::orderly_exit();
     use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
-    use objc2::{msg_send, runtime::AnyObject};
-    use objc2_foundation::NSString;
     use rune::*;
+    use rune_objc::{AnyObject, BOOL, NSString, from_objc_bool, msg_send};
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" { fn CGWindowListCopyWindowInfo(options: u32, relative: u32) -> *mut AnyObject; }
@@ -22,7 +24,7 @@ fn main() {
         unsafe {
             let all = CGWindowListCopyWindowInfo(0, 0);
             let count: usize = msg_send![all, count];
-            let get = |row: *mut AnyObject, key: &str| -> *mut AnyObject { msg_send![row, objectForKey: &*NSString::from_str(key)] };
+            let get = |row: *mut AnyObject, key: &str| -> *mut AnyObject { msg_send![row, objectForKey: NSString::from_str(key).as_objc_ptr()] };
             for i in 0..count {
                 let row: *mut AnyObject = msg_send![all, objectAtIndex: i];
                 let pid: u32 = msg_send![get(row, "kCGWindowOwnerPID"), unsignedIntValue];
@@ -32,7 +34,7 @@ fn main() {
                 let sharing: usize = msg_send![get(row, "kCGWindowSharingState"), unsignedIntegerValue];
                 let alpha: f64 = msg_send![get(row, "kCGWindowAlpha"), doubleValue];
                 let visible = get(row, "kCGWindowIsOnscreen");
-                let onscreen = !visible.is_null() && msg_send![visible, boolValue];
+                let onscreen = !visible.is_null() && { let v: BOOL = msg_send![visible, boolValue]; from_objc_bool(v) };
                 println!("{label}: level={level} alpha={alpha} sharing={sharing} onscreen={onscreen}");
                 if onscreen { on_screen += 1; }
                 if hidden && onscreen { clean = false; }
@@ -48,7 +50,7 @@ fn main() {
     let (created, ready) = std::sync::mpsc::channel();
     let overlay = app.overlay(OverlaySpec::new("Excluded panel", (32.0, 32.0), view)
         .options(OverlayOptions { prewarm: true, exclude_from_capture: true, input: OverlayInput::None, ..Default::default() })
-        .on_created(move |_| { let _ = created.send(()); }), ());
+        .on_created(move |_| { created.send(()).ok(); }), ());
     let passed = Arc::new(AtomicBool::new(true));
     let result = passed.clone();
     std::thread::spawn(move || {
@@ -56,7 +58,7 @@ fn main() {
         let check = |label: &'static str, hidden| {
             std::thread::sleep(Duration::from_millis(600));
             let (tx, rx) = std::sync::mpsc::channel();
-            handle.update(move |_, _| { let _ = tx.send(snapshot(label, hidden)); });
+            handle.update(move |_, _| { tx.send(snapshot(label, hidden)).ok(); });
             if !rx.recv_timeout(Duration::from_secs(10)).unwrap() { result.store(false, Ordering::SeqCst); }
         };
         check("prewarm", true);

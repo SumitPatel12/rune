@@ -9,7 +9,8 @@ pub const H: f32 = 540.0;
 
 /// An sRGB hex colour.
 pub fn c(hex: u32) -> Color {
-    rune::color::hex(&format!("#{hex:06x}")).unwrap()
+    let ch = |shift: u32| rune::color::srgb_decode(((hex >> shift) & 0xff) as f32 / 255.0);
+    Color { r: ch(16), g: ch(8), b: ch(0), a: 1.0 }
 }
 
 pub fn ca(hex: u32, a: f32) -> Color {
@@ -18,7 +19,6 @@ pub fn ca(hex: u32, a: f32) -> Color {
 
 pub const BG: u32 = 0x0b0b0d;
 pub const PANEL: u32 = 0x141417;
-pub const RAISED: u32 = 0x1b1b1f;
 pub const TEXT: u32 = 0xededef;
 pub const MUTED: u32 = 0x9a9aa3;
 pub const FAINT: u32 = 0x5f5f68;
@@ -27,19 +27,19 @@ pub fn hair() -> Color {
     ca(0xffffff, 0.08)
 }
 
-pub fn t(s: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
+pub fn t(s: impl rune::IntoTextStr, size: f32, weight: f32, color: u32) -> El {
     text(s).font(TextStyle::new(size, weight)).color(c(color))
 }
 
-pub fn ta(s: impl Into<String>, size: f32, weight: f32, color: u32, alpha: f32) -> El {
+pub fn ta(s: impl rune::IntoTextStr, size: f32, weight: f32, color: u32, alpha: f32) -> El {
     text(s).font(TextStyle::new(size, weight)).color(ca(color, alpha.clamp(0.0, 1.0)))
 }
 
-pub fn mono_a(s: impl Into<String>, size: f32, color: u32, alpha: f32) -> El {
+pub fn mono_a(s: impl rune::IntoTextStr, size: f32, color: u32, alpha: f32) -> El {
     text(s).font(TextStyle::new(size, 500.0).mono()).color(ca(color, alpha.clamp(0.0, 1.0)))
 }
 
-pub fn mono(s: impl Into<String>, size: f32, color: u32) -> El {
+pub fn mono(s: impl rune::IntoTextStr, size: f32, color: u32) -> El {
     text(s).font(TextStyle::new(size, 500.0).mono()).color(c(color))
 }
 

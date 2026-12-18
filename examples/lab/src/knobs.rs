@@ -3,7 +3,7 @@
 
 use std::sync::OnceLock;
 
-use rune_fx::{ElectricParams, FireParams, GlowParams, Knob, MotionBlurParams, PulseParams};
+use rune_fx::{ElectricParams, FireParams, GlowParams, Knob, LensParams, MotionBlurParams, PulseParams};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scene {
@@ -104,8 +104,14 @@ fn sw(id: &'static str, label: &'static str, palette: &'static [u32]) -> KnobSpe
 
 /// A slider over an effect's own knob: its range and default come from the typed params.
 fn fx(knobs: &'static [Knob], name: &'static str, label: &'static str, dec: u8) -> KnobSpec {
-    let k = knobs.iter().find(|k| k.name == name).unwrap_or_else(|| panic!("no knob {name}"));
+    let Some(k) = knobs.iter().find(|k| k.name == name) else { missing_knob(name) };
     KnobSpec { id: k.name, label, min: k.min, max: k.max, default: k.default, kind: Kind::Slider(dec) }
+}
+
+#[cold]
+#[inline(never)]
+fn missing_knob(name: &str) -> ! {
+    panic!("no knob {name}")
 }
 
 pub fn specs(scene: Scene) -> &'static [KnobSpec] {
@@ -200,6 +206,8 @@ fn build(scene: Scene) -> Vec<KnobSpec> {
             sl("dispersion", "Dispersion", 0.0, 0.5, 0.14, 2),
             sl("magnification", "Magnification", 0.9, 1.3, 1.04, 2),
             sl("frost", "Frost", 0.0, 1.0, 0.0, 2),
+            sl("frost_sigma", "Frost sigma", 0.0, 32.0, LensParams::DEFAULT_FROST_SIGMA, 0),
+            sl("veil", "Veil", 0.0, 1.0, 0.0, 2),
             tg("crt", "CRT terminal", true),
         ],
         Scene::Extras => vec![

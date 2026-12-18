@@ -39,15 +39,19 @@ pub enum PropClass {
     Other,
 }
 
+const REDUCED_FADE_DURATION: f32 = 0.18;
+
 /// The fade that replaces travel under Reduce Motion (OpenCode `reducedFade` .20, 75 ms in a native app;
 /// Kit: ≈ .15–.2 s).
-pub const REDUCED_FADE: Curve = Curve::Tween { duration: 0.18, easing: Easing::EASE_IN_OUT };
+pub const REDUCED_FADE: Curve = Curve::Tween { duration: REDUCED_FADE_DURATION, easing: Easing::EASE_IN_OUT };
 
 impl PropClass {
     /// Settle thresholds, set below the 1/64 px snap quantum so the final snap is invisible
-    /// (research 06 §2.3). `pixel_scale` is device pixels per point.
+    /// (research 06 §2.3). `pixel_scale` is device pixels per point (clamped to `[1.0, 1e6]`,
+    /// with `NaN` treated as `1.0`).
     pub fn eps(self, pixel_scale: f32) -> Eps {
-        let px = 1.0 / (128.0 * pixel_scale.max(1.0));
+        let scale = if pixel_scale.is_nan() { 1.0 } else { pixel_scale.clamp(1.0, 1e6) };
+        let px = 1.0 / (128.0 * scale);
         let pos = match self {
             PropClass::Spatial | PropClass::Shape | PropClass::Gesture | PropClass::Blur => px,
             PropClass::Scale | PropClass::Rotation | PropClass::Presence => 1e-5,
@@ -57,11 +61,15 @@ impl PropClass {
         Eps { pos, vel: pos * 10.0 }
     }
 
-    /// What Reduce Motion turns `curve` into for this class (research 06 §2.12): travel, scale,
-    /// rotation, shape and blur jump; opacity, colour and presence take a short fade; the user's
-    /// own gestures are untouched.
+    /// What Reduce Motion turns `curve` into for this class (research 06 §2.12): instant and
+    /// zero-duration curves stay instant; travel, scale, rotation, shape and blur jump; opacity,
+    /// colour and presence take a short fade (capped at `REDUCED_FADE`, never lengthened); the
+    /// user's own gestures are untouched.
     pub fn reduce(self, curve: Curve) -> Curve {
-        if matches!(curve, Curve::Instant | Curve::Decay(_)) {
+        if is_reduced_instant(curve) {
+            return Curve::Instant;
+        }
+        if matches!(curve, Curve::Decay(_)) {
             return curve;
         }
         match self {
@@ -70,9 +78,47 @@ impl PropClass {
             | PropClass::Rotation
             | PropClass::Shape
             | PropClass::Blur => Curve::Instant,
-            PropClass::Opacity | PropClass::Color | PropClass::Presence => REDUCED_FADE,
+            PropClass::Opacity | PropClass::Color | PropClass::Presence => match curve {
+                Curve::Tween { duration, .. } | Curve::Hermite { duration, .. } if duration < REDUCED_FADE_DURATION => {
+                    Curve::Tween { duration, easing: Easing::EASE_IN_OUT }
+                }
+                _ => REDUCED_FADE,
+            },
             PropClass::Gesture | PropClass::Other => curve,
         }
+    }
+
+    /// Like [`Self::reduce`], except a positive-duration [`Curve::Tween`] on
+    /// [`PropClass::Opacity`] or [`PropClass::Presence`] keeps its own [`Easing`] when
+    /// [`Easing::is_monotonic_unit`] is `true`, while still capping duration at `REDUCED_FADE`
+    /// (0.18 s).
+    ///
+    /// Non-monotonic, overshooting, or stepped easings (such as [`Easing::OVERSHOOT`] and
+    /// [`Easing::Steps`]), non-tween curves, and all other property classes behave identically
+    /// to [`Self::reduce`] (spatial, scale, rotation, shape, and blur still snap to
+    /// [`Curve::Instant`]).
+    pub fn reduce_preserving_easing(self, curve: Curve) -> Curve {
+        if is_reduced_instant(curve) {
+            return Curve::Instant;
+        }
+        match (self, curve) {
+            (PropClass::Opacity | PropClass::Presence, Curve::Tween { duration, easing })
+                if easing.is_monotonic_unit() =>
+            {
+                Curve::Tween { duration: duration.min(REDUCED_FADE_DURATION), easing }
+            }
+            _ => self.reduce(curve),
+        }
+    }
+}
+
+/// Whether `curve` stays instant under Reduce Motion. Positive-infinity tween and Hermite
+/// durations stay non-instant here so [`PropClass::reduce`] caps them at [`REDUCED_FADE`].
+#[inline]
+fn is_reduced_instant(curve: Curve) -> bool {
+    match curve {
+        Curve::Tween { duration, .. } | Curve::Hermite { duration, .. } if duration == f32::INFINITY => false,
+        _ => curve.is_instant(),
     }
 }
 
@@ -130,6 +176,13 @@ pub mod prop {
     /// long flight a few points short and snap.
     pub const TRAVEL: Prop<Vec2> = Prop::builtin(11, PropClass::Scale);
 
-    /// Number of built-in property ids (the scene caches these per node).
+    /// Separate presence progress (0 absent, 1 present) driving non-spatial transition effects
+    /// (`opacity`, including `opacity_window`, and `blur`) when
+    /// [`Scene::set_transition_opacity_motion`](crate::Scene::set_transition_opacity_motion) is
+    /// installed. Stored in a sparse side map on `Scene` rather than `Node::tracks` so nodes
+    /// without an effects curve override pay zero extra bytes.
+    pub const PRESENCE_OPACITY: Prop<f32> = Prop::builtin(12, PropClass::Presence);
+
+    /// Number of inline built-in property slots cached on every scene node (`0..BUILTIN_COUNT`).
     pub const BUILTIN_COUNT: usize = 12;
 }

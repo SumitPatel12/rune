@@ -2,7 +2,9 @@
 //! entity-relationship diagrams, gantt and pie charts, mindmaps, timelines, user journeys, git
 //! graphs, quadrant and XY charts, sankey, block, requirement and C4 diagrams, parsed and laid out
 //! in Rust and drawn with [`rune::Shape`]s and text, so they theme with the app and stay crisp at
-//! any scale. No JavaScript, web view or network.
+//! any scale. No JavaScript, web view or network on native targets; on browser
+//! `wasm32-unknown-unknown`, diagram parsing, layout, and SVG export run inside a lazily-fetched
+//! `mermaid.wasm` WebAssembly module so the main web bundle stays small.
 //!
 //! **Flowcharts** (`graph` or `flowchart`, directions `TD`/`TB`/`BT`/`LR`/`RL`): node shapes
 //! `[rect]`, `(rounded)`, `([stadium])`, `[[subroutine]]`, `[(cylinder)]`, `((circle))`,
@@ -91,7 +93,8 @@
 //! without its closer (`B[/items split view]`) is a plain rectangle holding the text as written;
 //! blocks left open close at the end. [`render`] returns `None`, so callers can show the source,
 //! only for a diagram type it doesn't know (kanban, packet, architecture, …), when nothing reads,
-//! or past the size bounds (400 items, nesting 8 deep).
+//! or past the size bounds (400 items by default — configurable up to 1,500 via
+//! [`DiagramStyle::max_items`] — and nesting 8 deep).
 //!
 //! **Streaming.** Each node, edge, participant, message and frame is its own element, keyed by
 //! what it is (a flowchart node by its id), so a diagram rebuilt as its source grows keeps what
@@ -102,87 +105,88 @@
 //! closes. [`render_streamed`] lays the finished source out as [`render`] and
 //! [`render_with_hover`] do (they draw everything the frame it mounts), so a diagram settles in
 //! one glide once it has all arrived and doesn't move after.
+//!
+//! A complete line that draws nothing must not take the drawing before it off screen.
+//! [`try_render_streaming_fence`] draws one open fence by its [`FenceId`]: the same complete
+//! lines cost a comparison, a line that only extends the last one builds once held to its
+//! layouts, and a line that reads into no drawing at all leaves the last drawing that did paint
+//! in place (`held`) until a later line draws again, the fence closes ([`forget_fence`]), or
+//! the stream ends. The drawing is kept per fence, never as the answer for its failing text.
 
-mod block;
-mod c4;
+#![forbid(unsafe_code)]
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod bridge;
 mod canvas;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod chart;
-mod class;
-mod connector;
-mod date;
-mod er;
-mod flowchart;
-mod gantt;
-mod git;
-mod hover;
-mod ink;
-mod journey;
-mod layered;
-mod layered_draw;
-mod mindmap;
-mod parts;
-mod pie;
-mod quadrant;
-mod requirement;
-mod route;
-mod sankey;
-mod scenes;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+mod coalesce;
+mod error;
+mod fence;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[path = "fence_tests.rs"]
+mod fence_tests;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod fetch;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod graph;
+mod header;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod layout;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod measure;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod parser;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod sequence;
-mod sequence_draw;
-mod shape;
-mod state;
-mod steady;
-mod timeline;
-mod xychart;
-
-use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod sheet;
+mod steady_mem;
+mod style;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod syntax;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod tests;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod wasm_host;
+mod web_state;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+mod wire;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod worker;
 
 use rune::{Color, El, TextStyle, oklch, oklcha, tok};
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use canvas::Scene;
-pub use hover::Hover;
+use canvas::scenes;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use parser::{Diagram, parse, parse_with, try_parse_with};
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+use parser::{Parsed, cleaned, guarded};
 
-/// Colours and type a diagram draws with.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DiagramStyle {
-    pub text: Color,
-    pub muted: Color,
-    pub surface: Color,
-    pub surface_border: Color,
-    pub node_fill: Color,
-    pub node_border: Color,
-    pub line: Color,
-    pub cluster_fill: Color,
-    pub note_fill: Color,
-    pub note_border: Color,
-    pub font: TextStyle,
-    pub max_width: f32,
-    /// Set with [`Self::min_scale`].
-    min_scale: f32,
-}
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use sheet::{
+    EdgeStyle, NodeStyle, StyleSheet, adapt_fill, adapt_stroke, oklab_mix, parse_color_spec,
+    parse_edge_style_props, parse_px, parse_style_props,
+};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use style::MAX_DEPTH;
+pub(crate) use style::{MAX_ITEMS, MAX_ITEMS_CEILING};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use syntax::{Cur, clean, clean_quoted, keyword, parse_title_rest, statements, word};
 
-impl Hash for DiagramStyle {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        [
-            self.text,
-            self.muted,
-            self.surface,
-            self.surface_border,
-            self.node_fill,
-            self.node_border,
-            self.line,
-            self.cluster_fill,
-            self.note_fill,
-            self.note_border,
-        ]
-        .hash(state);
-        self.font.hash(state);
-        let bits = if self.max_width == 0.0 { 0 } else if self.max_width.is_nan() { f32::NAN.to_bits() } else { self.max_width.to_bits() };
-        bits.hash(state);
-        self.min_scale.to_bits().hash(state);
-    }
-}
+pub use canvas::drawing::DrawingModel;
+pub use canvas::drawing::prepare_drawing;
+pub use canvas::drawing::try_prepare_drawing;
+pub use canvas::model::Hover;
+pub use error::MermaidError;
+pub use fence::{FenceDrawing, FenceId, forget_fence, try_render_streaming_fence};
+pub use style::{DiagramStyle, FlowchartGeometry};
+pub use web_state::set_web_mermaid_url;
+pub use web_state::set_web_waker;
+pub use web_state::web_ready_generation;
 
 impl DiagramStyle {
     /// Neutral light or dark colours derived from Rune's core tokens.
@@ -194,35 +198,52 @@ impl DiagramStyle {
             surface: t.bg,
             surface_border: t.separator,
             node_fill: t.card,
-            node_border: t.text.alpha(0.2),
-            line: t.text.alpha(0.42),
-            cluster_fill: t.text.alpha(if dark { 0.04 } else { 0.025 }),
+            node_border: t.text.alpha(if dark { 0.16 } else { 0.18 }),
+            line: t.text.alpha(0.5),
+            cluster_fill: t.text.alpha(if dark { 0.035 } else { 0.03 }),
             note_fill: oklcha(if dark { 0.3 } else { 0.95 }, 0.04, 80.0, 1.0),
             note_border: oklch(if dark { 0.4 } else { 0.85 }, 0.08, 80.0),
             font: TextStyle::new(13.0, 400.0).lh(18.0),
             max_width: 680.0,
-            min_scale: 0.6,
+            min_scale: 0.75,
+            max_items: MAX_ITEMS,
+            analytic_fills: false,
+            path_budget: rune::shape::PathBudget::DEFAULT,
+            flowchart: FlowchartGeometry::default(),
         }
-    }
-
-    /// The least a diagram wider than [`Self::max_width`] shrinks to (0.6 by default). Past it,
-    /// the card shows the middle and fades out at its sides. `0.0` always fits the whole
-    /// diagram in.
-    pub fn min_scale(mut self, k: f32) -> Self {
-        self.min_scale = k.clamp(0.0, 1.0);
-        self
     }
 }
 
 /// `src` drawn as a diagram card in `style`, or `None` when it is outside the supported subset.
 pub fn render(src: &str, style: &DiagramStyle) -> Option<El> {
-    render_with_hover(src, style, Hover::Edges, style.text.alpha(0.9))
+    try_render(src, style).ok()
+}
+
+/// Like [`render`], returning a [`MermaidError`] explaining why `src` produced no diagram.
+pub fn try_render(src: &str, style: &DiagramStyle) -> Result<El, MermaidError> {
+    try_render_with_hover(src, style, Hover::Edges, style.text.alpha(0.9))
 }
 
 /// [`render`], with `hover` lighting up in `color` while the pointer is over a flowchart, state
 /// or class diagram node; an edge, or its label, lights itself and its label whatever `hover` is
 /// short of [`Hover::Off`].
-pub fn render_with_hover(src: &str, style: &DiagramStyle, hover: Hover, color: Color) -> Option<El> {
+pub fn render_with_hover(
+    src: &str,
+    style: &DiagramStyle,
+    hover: Hover,
+    color: Color,
+) -> Option<El> {
+    try_render_with_hover(src, style, hover, color).ok()
+}
+
+/// Like [`render_with_hover`], returning a [`MermaidError`] explaining why `src` produced no
+/// diagram.
+pub fn try_render_with_hover(
+    src: &str,
+    style: &DiagramStyle,
+    hover: Hover,
+    color: Color,
+) -> Result<El, MermaidError> {
     render_inner(src, style, hover, color, Mode::Still)
 }
 
@@ -231,14 +252,170 @@ pub fn render_with_hover(src: &str, style: &DiagramStyle, hover: Hover, color: C
 /// The diagram only grows: what's drawn keeps its order and place, as far as what's new leaves
 /// room, and no gap closes.
 pub fn render_streaming(src: &str, style: &DiagramStyle, hover: Hover, color: Color) -> Option<El> {
-    render_inner(src, style, hover, color, Mode::Growing)
+    render_inner(src, style, hover, color, Mode::Growing).ok()
 }
 
 /// [`render_streaming`] for the whole source once it has all arrived: laid out as
 /// [`render_with_hover`] lays it out, so the diagram settles there in one glide, while what's
 /// new since the last build still comes in on its own.
 pub fn render_streamed(src: &str, style: &DiagramStyle, hover: Hover, color: Color) -> Option<El> {
-    render_inner(src, style, hover, color, Mode::Settled)
+    render_inner(src, style, hover, color, Mode::Settled).ok()
+}
+
+/// A diagram's title and drawing without its card, for a viewer that frames and scales it
+/// itself (a lightbox whose frame stays the card's size while the drawing grows).
+#[non_exhaustive]
+pub struct Drawing {
+    pub el: El,
+    /// The points `el` takes.
+    pub size: [f32; 2],
+    /// The fill and border of the card it would draw in, for the viewer's frame.
+    pub surface: Color,
+    pub surface_border: Color,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    scene: std::rc::Rc<Scene>,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    src: std::rc::Rc<str>,
+    style: DiagramStyle,
+}
+
+impl Drawing {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn new(
+        el: El,
+        size: [f32; 2],
+        scene: std::rc::Rc<Scene>,
+        style: DiagramStyle,
+    ) -> Self {
+        Self {
+            el,
+            size,
+            surface: style.surface,
+            surface_border: style.surface_border,
+            scene,
+            style,
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn new(el: El, size: [f32; 2], style: DiagramStyle, src: std::rc::Rc<str>) -> Self {
+        Self {
+            el,
+            size,
+            surface: style.surface,
+            surface_border: style.surface_border,
+            src,
+            style,
+        }
+    }
+
+    /// Serializes this already-laid-out diagram (including its fitted scale, title, paths, and
+    /// measured `<text>` labels) as a static, self-contained framed-card SVG document.
+    pub fn to_svg(&self) -> String {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            canvas::svg::render(&self.scene, &self.style, true)
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            wasm_host::render_svg(&self.src, &self.style, true).unwrap_or_default()
+        }
+    }
+
+    /// Like [`Self::to_svg`], without the surrounding surface card frame or card padding.
+    pub fn to_svg_bare(&self) -> String {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            canvas::svg::render(&self.scene, &self.style, false)
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            wasm_host::render_svg(&self.src, &self.style, false).unwrap_or_default()
+        }
+    }
+}
+
+/// [`render_with_hover`]'s title and drawing alone, laid out and fitted for `style.max_width`
+/// as its card would be.
+pub fn render_drawing(
+    src: &str,
+    style: &DiagramStyle,
+    hover: Hover,
+    color: Color,
+) -> Option<Drawing> {
+    try_render_drawing(src, style, hover, color).ok()
+}
+
+/// Like [`render_drawing`], returning a [`MermaidError`] explaining why `src` produced no diagram.
+pub fn try_render_drawing(
+    src: &str,
+    style: &DiagramStyle,
+    hover: Hover,
+    color: Color,
+) -> Result<Drawing, MermaidError> {
+    let hover = (hover != Hover::Off).then_some((hover, color));
+    let scene = scenes::built(src, style, hover, None).0?;
+    let (el, size) = scene.drawing(style, None);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        Ok(Drawing::new(el, size, scene, *style))
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        Ok(Drawing::new(el, size, *style, std::rc::Rc::from(src)))
+    }
+}
+
+/// Renders `src` in `style` as a static, self-contained framed-card SVG document (surface fill,
+/// border, padding, title, fitted scale/viewBox, paths, and measured `<text>` labels, with no
+/// scripts, images, external fonts, or `url()` references), or `None` when `src` is outside the
+/// supported subset.
+pub fn render_svg(src: &str, style: &DiagramStyle) -> Option<String> {
+    try_render_svg(src, style).ok()
+}
+
+/// Like [`render_svg`], returning a [`MermaidError`] explaining why `src` produced no diagram.
+pub fn try_render_svg(src: &str, style: &DiagramStyle) -> Result<String, MermaidError> {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let scene = scenes::built(src, style, None, None).0?;
+        Ok(canvas::svg::render(&scene, style, true))
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        render_svg_web(src, style, true)
+    }
+}
+
+/// Like [`render_svg`], emitting only the title and fitted diagram without the card frame or
+/// card padding.
+pub fn render_svg_bare(src: &str, style: &DiagramStyle) -> Option<String> {
+    try_render_svg_bare(src, style).ok()
+}
+
+/// Like [`render_svg_bare`], returning a [`MermaidError`] explaining why `src` produced no
+/// diagram.
+pub fn try_render_svg_bare(src: &str, style: &DiagramStyle) -> Result<String, MermaidError> {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let scene = scenes::built(src, style, None, None).0?;
+        Ok(canvas::svg::render(&scene, style, false))
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        render_svg_web(src, style, false)
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn render_svg_web(src: &str, style: &DiagramStyle, framed: bool) -> Result<String, MermaidError> {
+    match header::classify_header(src) {
+        header::HeaderKind::Empty => Err(MermaidError::Empty),
+        header::HeaderKind::Unsupported(header) => Err(MermaidError::UnsupportedDiagram {
+            header: header.to_owned(),
+        }),
+        header::HeaderKind::Supported(_) => wasm_host::render_svg(src, style, framed),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -247,514 +424,131 @@ enum Mode {
     Still,
     /// Laid out afresh; what's new comes in on its own.
     Settled,
-    /// Held to the build one line shorter ([`steady`]); what's new comes in on its own.
+    /// Held to the build one line shorter; what's new comes in on its own.
     Growing,
 }
 
-fn render_inner(src: &str, style: &DiagramStyle, hover: Hover, color: Color, mode: Mode) -> Option<El> {
+fn render_inner(
+    src: &str,
+    style: &DiagramStyle,
+    hover: Hover,
+    color: Color,
+    mode: Mode,
+) -> Result<El, MermaidError> {
     let hover = (hover != Hover::Off).then_some((hover, color));
-    let scene = if mode == Mode::Growing { scenes::growing(src, style, hover) } else { scenes::built(src, style, hover, None).0 };
+    let scene = if mode == Mode::Growing {
+        scenes::growing(src, style, hover)
+    } else {
+        scenes::built(src, style, hover, None).0
+    };
     scene.map(|s| s.el(style, mode != Mode::Still))
 }
 
-/// Whether `src` parses as a supported diagram.
-pub fn supported(src: &str) -> bool {
-    parse(src).is_some()
-}
-
-pub(crate) enum Diagram {
-    Flowchart(flowchart::Flowchart),
-    Sequence(sequence::Sequence),
-    State(state::StateDiagram),
-    Class(class::ClassDiagram),
-    Er(er::ErDiagram),
-    Gantt(gantt::Gantt),
-    Pie(pie::Pie),
-    Mindmap(mindmap::Mindmap),
-    Timeline(timeline::Timeline),
-    Journey(journey::Journey),
-    Git(git::GitGraph),
-    Quadrant(quadrant::Quadrant),
-    XyChart(xychart::XyChart),
-    Sankey(sankey::Sankey),
-    Block(block::BlockDiagram),
-    Requirement(requirement::Requirements),
-    C4(c4::C4),
-}
-
-pub(crate) struct Parsed {
-    pub title: Option<String>,
-    pub diagram: Diagram,
-}
-
-/// Diagrams bigger than this are left as source: they would be unreadable at markdown width.
-pub(crate) const MAX_ITEMS: usize = 400;
-
-/// How deep subgraphs, composite states, frames and other blocks may nest.
-pub(crate) const MAX_DEPTH: usize = 8;
-
 /// Whether `src`, the complete lines of a diagram still arriving, may draw once more arrive: it
 /// has no header yet (only blank lines, comments or front matter), or its header names a type
-/// this crate draws.
+/// this crate draws. On browser `wasm32`, returns `false` once `mermaid.wasm` fails to load so
+/// open streaming fences fall back to showing source instead of holding a blank placeholder.
 pub fn may_draw(src: &str) -> bool {
-    let (_, mut lines) = cleaned(src);
-    lines.next().is_none_or(|(_, header)| KINDS.contains(&header.split_once(|c: char| c.is_whitespace() || c == ';').map_or(header, |h| h.0)))
-}
-
-/// Every diagram type [`parse`] reads, by its header's first word.
-const KINDS: &[&str] = &[
-    "graph", "flowchart", "sequenceDiagram", "stateDiagram", "stateDiagram-v2", "classDiagram", "erDiagram", "gantt", "pie",
-    "mindmap", "timeline", "journey", "gitGraph", "gitGraph:", "quadrantChart", "xychart-beta", "xychart", "sankey-beta",
-    "sankey", "block-beta", "block", "requirementDiagram", "C4Context", "C4Container", "C4Component", "C4Dynamic",
-    "C4Deployment",
-];
-
-/// `src`'s front-matter title, and its lines with their indents, without comments, directives
-/// and front matter.
-fn cleaned(src: &str) -> (Option<String>, std::iter::Peekable<std::vec::IntoIter<(usize, &str)>>) {
-    let mut cleaned = Vec::new();
-    let mut in_directive = false;
-    for raw in src.lines() {
-        let l = raw.trim();
-        if in_directive {
-            if let Some(pos) = l.find("}%%") {
-                in_directive = false;
-                let rest = l[pos + 3..].trim();
-                if !rest.is_empty() && !rest.starts_with("%%") {
-                    cleaned.push((0, rest));
-                }
-            }
-            continue;
-        }
-        if l.starts_with("%%{") {
-            if let Some(pos) = l.find("}%%") {
-                let rest = l[pos + 3..].trim();
-                if !rest.is_empty() && !rest.starts_with("%%") {
-                    cleaned.push((0, rest));
-                }
-            } else {
-                in_directive = true;
-            }
-            continue;
-        }
-        if !l.is_empty() && !l.starts_with("%%") {
-            // Mindmaps nest by indentation.
-            cleaned.push((raw.len() - raw.trim_start().len(), l));
-        }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    if wasm_host::is_failed() {
+        return false;
     }
-    let mut lines = cleaned.into_iter().peekable();
-    let mut fm_title = None;
-    // A front-matter block (`---` … `---`) may carry `title: …` and config.
-    if lines.peek().map(|l| l.1) == Some("---") {
-        lines.next();
-        for (_, l) in lines.by_ref() {
-            if l == "---" {
-                break;
-            }
-            if let Some(rest) = l.strip_prefix("title:") {
-                let t = clean_quoted(rest);
-                if !t.is_empty() {
-                    fm_title = Some(t);
-                }
-            }
-        }
+    header::may_draw(src)
+}
+
+/// Whether `src` parses as a supported diagram under the default item limit (400).
+pub fn supported(src: &str) -> bool {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        parse(src).is_some()
     }
-    (fm_title, lines)
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        matches!(
+            header::classify_header(src),
+            header::HeaderKind::Supported(_)
+        ) && wasm_host::is_supported(src, MAX_ITEMS)
+    }
 }
 
-pub(crate) fn parse(src: &str) -> Option<Parsed> {
-    let (fm_title, mut lines) = cleaned(src);
-    let (_, header) = lines.next()?;
-    let (kind, rest) = header.split_once(|c: char| c.is_whitespace() || c == ';').unwrap_or((header, ""));
-    let (indents, body): (Vec<usize>, Vec<&str>) = lines.unzip();
-    let (body_title, diagram) = match kind {
-        "graph" | "flowchart" => flowchart::parse(rest, &body).map(|f| (f.title.clone(), Diagram::Flowchart(f)))?,
-        "sequenceDiagram" => sequence::parse(rest, &body).map(|s| (s.title.clone(), Diagram::Sequence(s)))?,
-        "stateDiagram" | "stateDiagram-v2" => state::parse(rest, &body).map(|s| (s.title.clone(), Diagram::State(s)))?,
-        "classDiagram" => class::parse(rest, &body).map(|c| (c.title.clone(), Diagram::Class(c)))?,
-        "erDiagram" => er::parse(rest, &body).map(|e| (e.title.clone(), Diagram::Er(e)))?,
-        "gantt" => gantt::parse(rest, &body).map(|g| (g.title.clone(), Diagram::Gantt(g)))?,
-        "pie" => pie::parse(rest, &body).map(|p| (p.title.clone(), Diagram::Pie(p)))?,
-        "mindmap" => mindmap::parse(&body, &indents).map(|m| (None, Diagram::Mindmap(m)))?,
-        "timeline" => timeline::parse(rest, &body).map(|t| (t.title.clone(), Diagram::Timeline(t)))?,
-        "journey" => journey::parse(&body).map(|j| (j.title.clone(), Diagram::Journey(j)))?,
-        "gitGraph" | "gitGraph:" => git::parse(rest, &body).map(|g| (None, Diagram::Git(g)))?,
-        "quadrantChart" => quadrant::parse(&body).map(|q| (q.title.clone(), Diagram::Quadrant(q)))?,
-        "xychart-beta" | "xychart" => xychart::parse(rest, &body).map(|x| (x.title.clone(), Diagram::XyChart(x)))?,
-        "sankey-beta" | "sankey" => sankey::parse(&body).map(|s| (None, Diagram::Sankey(s)))?,
-        "block-beta" | "block" => block::parse(&body).map(|b| (None, Diagram::Block(b)))?,
-        "requirementDiagram" => requirement::parse(&body).map(|r| (None, Diagram::Requirement(r)))?,
-        "C4Context" | "C4Container" | "C4Component" | "C4Dynamic" | "C4Deployment" => c4::parse(kind, &body).map(|c| (c.title.clone(), Diagram::C4(c)))?,
-        _ => return None,
-    };
-    Some(Parsed { title: body_title.or(fm_title), diagram })
+/// Whether `src` parses as a supported diagram under `style`'s settings (such as
+/// [`DiagramStyle::max_items`]).
+///
+/// ```no_run
+/// # use rune_mermaid::{DiagramStyle, supported_with};
+/// let style = DiagramStyle::neutral(false).max_items(1_000);
+/// let _ok = supported_with("flowchart TD\n  A --> B", &style);
+/// ```
+pub fn supported_with(src: &str, style: &DiagramStyle) -> bool {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        parse_with(src, style.max_items).is_some()
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        matches!(
+            header::classify_header(src),
+            header::HeaderKind::Supported(_)
+        ) && wasm_host::is_supported(src, style.max_items)
+    }
 }
 
-pub(crate) fn scene(src: &str, paint: &DiagramStyle, hover: Option<(Hover, Color)>) -> Option<Scene> {
-    let parsed = parse(src)?;
-    let s = match &parsed.diagram {
-        Diagram::Flowchart(f) => flowchart::draw(f, paint, hover),
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) fn scene(
+    src: &str,
+    paint: &DiagramStyle,
+    hover: Option<(Hover, Color)>,
+) -> Option<Scene> {
+    try_scene(src, paint, hover).ok()
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn try_scene(
+    src: &str,
+    paint: &DiagramStyle,
+    hover: Option<(Hover, Color)>,
+) -> Result<Scene, MermaidError> {
+    let parsed = try_parse_with(src, paint.max_items)?;
+    let layered = matches!(
+        parsed.diagram,
+        Diagram::Flowchart(_)
+            | Diagram::State(_)
+            | Diagram::Class(_)
+            | Diagram::Er(_)
+            | Diagram::Requirement(_)
+            | Diagram::C4(_)
+    );
+    let drawn = match &parsed.diagram {
+        Diagram::Flowchart(f) => graph::flowchart::draw(f, paint, hover),
         Diagram::Sequence(s) => sequence::draw(s, paint),
-        Diagram::State(s) => state::draw(s, paint, hover),
-        Diagram::Class(c) => class::draw(c, paint, hover),
-        Diagram::Er(e) => er::draw(e, paint, hover),
-        Diagram::Gantt(g) => gantt::draw(g, paint),
-        Diagram::Pie(p) => pie::draw(p, paint),
-        Diagram::Mindmap(m) => mindmap::draw(m, paint),
-        Diagram::Timeline(t) => timeline::draw(t, paint),
-        Diagram::Journey(j) => journey::draw(j, paint),
-        Diagram::Git(g) => git::draw(g, paint),
-        Diagram::Quadrant(q) => quadrant::draw(q, paint),
-        Diagram::XyChart(x) => xychart::draw(x, paint),
-        Diagram::Sankey(s) => sankey::draw(s, paint),
-        Diagram::Block(b) => block::draw(b, paint),
-        Diagram::Requirement(r) => requirement::draw(r, paint, hover),
-        Diagram::C4(c) => c4::draw(c, paint, hover),
-    }?;
-    Some(s.with_title(parsed.title))
-}
-
-/// Strips one pair of surrounding `"…"` quotes (unescaping `\"`), then runs [`clean`].
-pub(crate) fn clean_quoted(s: &str) -> String {
-    let t = s.trim();
-    if let Some(inner) = t.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
-        return clean(&inner.replace("\\\"", "\""));
-    }
-    clean(t)
-}
-
-/// Mermaid label markup to plain text: `<br>` and `\n` breaks, entity codes, markdown-string backticks.
-pub(crate) fn clean(s: &str) -> String {
-    let s = s.trim();
-    let s = s.strip_prefix('`').and_then(|s| s.strip_suffix('`')).unwrap_or(s);
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = rest.find(['<', '#', '&', '\\']) {
-        out.push_str(&rest[..i]);
-        rest = &rest[i..];
-        let lower = rest.get(..6).unwrap_or(rest).to_ascii_lowercase();
-        let (rep, len) = if lower.starts_with("<br>") {
-            ("\n", 4)
-        } else if lower.starts_with("<br/>") {
-            ("\n", 5)
-        } else if lower.starts_with("<br />") {
-            ("\n", 6)
-        } else if rest.starts_with("\\n") {
-            ("\n", 2)
-        } else if rest.starts_with("#quot;") {
-            ("\"", 6)
-        } else if rest.starts_with("#59;") {
-            (";", 4)
-        } else if rest.starts_with("#35;") {
-            ("#", 4)
-        } else if rest.starts_with("&amp;") {
-            ("&", 5)
-        } else if rest.starts_with("&lt;") {
-            ("<", 4)
-        } else if rest.starts_with("&gt;") {
-            (">", 4)
-        } else if rest.starts_with("&quot;") {
-            ("\"", 6)
-        } else if rest.starts_with("&apos;") || rest.starts_with("#apos;") {
-            ("'", 6)
-        } else {
-            (&rest[..1], 1)
-        };
-        out.push_str(rep);
-        rest = &rest[len..];
-    }
-    out.push_str(rest);
-    out.lines().map(str::trim).collect::<Vec<_>>().join("\n")
-}
-
-/// Optional CSS-like node colours from `style` or `classDef`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct NodeStyle {
-    pub fill: Option<Color>,
-    pub stroke: Option<Color>,
-    pub color: Option<Color>,
-}
-
-impl NodeStyle {
-    pub(crate) fn merge(self, over: NodeStyle) -> NodeStyle {
-        NodeStyle {
-            fill: over.fill.or(self.fill),
-            stroke: over.stroke.or(self.stroke),
-            color: over.color.or(self.color),
-        }
-    }
-
-    /// Resolves `(fill, border, text)` against `paint` in Oklab so light-mode Mermaid hex fills
-    /// (like `fill:#dcf5dc`) read cleanly in both dark and light themes without washing out text.
-    pub(crate) fn resolve(self, paint: &DiagramStyle) -> (Color, Color, Color) {
-        let fill = self.fill.map_or(paint.node_fill, |c| adapt_fill(paint.node_fill, c, 0.055, 0.035));
-        let border = self.stroke.or(self.fill).map_or(paint.node_border, |c| adapt_stroke(paint.node_border, c, paint.node_fill.to_oklab()[0] < 0.5));
-        let text = match self.color {
-            Some(c) if (c.to_oklab()[0] - fill.to_oklab()[0]).abs() > 0.35 => c,
-            _ => paint.text,
-        };
-        (fill, border, text)
-    }
-}
-
-/// Optional edge overrides from `linkStyle`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct EdgeStyle {
-    pub stroke: Option<Color>,
-    pub width: Option<f32>,
-}
-
-impl EdgeStyle {
-    pub(crate) fn merge(self, over: EdgeStyle) -> EdgeStyle {
-        EdgeStyle { stroke: over.stroke.or(self.stroke), width: over.width.or(self.width) }
-    }
-}
-
-/// Accumulates `classDef`, `class` / `:::class`, and `style` rules and resolves a node's [`NodeStyle`].
-#[derive(Default)]
-pub(crate) struct StyleSheet {
-    defs: HashMap<String, NodeStyle>,
-    classes: HashMap<String, Vec<String>>,
-    inline: HashMap<String, NodeStyle>,
-}
-
-impl StyleSheet {
-    pub(crate) fn class_def(&mut self, rest: &str) -> Option<()> {
-        let (names, props) = rest.trim().split_once(char::is_whitespace)?;
-        let st = parse_style_props(props);
-        for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-            self.defs.insert(name.to_owned(), st);
-        }
-        Some(())
-    }
-
-    pub(crate) fn assign_classes(&mut self, rest: &str) -> Option<()> {
-        let (targets, classes) = rest.trim().split_once(char::is_whitespace)?;
-        let cls_list: Vec<&str> = classes.split(',').map(str::trim).filter(|c| !c.is_empty()).collect();
-        for id in targets.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-            for &cls in &cls_list {
-                self.add_class(id, cls);
-            }
-        }
-        Some(())
-    }
-
-    pub(crate) fn style(&mut self, rest: &str) -> Option<()> {
-        let (targets, props) = rest.trim().split_once(char::is_whitespace)?;
-        let st = parse_style_props(props);
-        for id in targets.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-            self.add_style(id, st);
-        }
-        Some(())
-    }
-
-    pub(crate) fn add_class(&mut self, id: &str, class: &str) {
-        if !id.is_empty() && !class.is_empty() {
-            self.classes.entry(id.to_owned()).or_default().push(class.to_owned());
-        }
-    }
-
-    pub(crate) fn add_style(&mut self, id: &str, st: NodeStyle) {
-        if !id.is_empty() {
-            let cur = self.inline.get(id).copied().unwrap_or_default();
-            self.inline.insert(id.to_owned(), cur.merge(st));
-        }
-    }
-
-    /// Strips a trailing `:::class` from `raw`, recording the class assignment.
-    pub(crate) fn strip_inline(&mut self, raw: &str) -> Option<String> {
-        match raw.split_once(":::") {
-            Some((id, cls)) => {
-                let (id, cls) = (id.trim(), cls.trim());
-                if id.is_empty() || cls.is_empty() {
-                    return None;
-                }
-                self.add_class(id, cls);
-                Some(id.to_owned())
-            }
-            None => Some(raw.trim().to_owned()),
-        }
-    }
-
-    pub(crate) fn get(&self, id: &str) -> NodeStyle {
-        let mut st = NodeStyle::default();
-        if let Some(classes) = self.classes.get(id) {
-            for cls in classes {
-                if let Some(&cs) = self.defs.get(cls) {
-                    st = st.merge(cs);
-                }
-            }
-        }
-        if let Some(&inline) = self.inline.get(id) {
-            st = st.merge(inline);
-        }
-        st
-    }
-}
-
-/// Adapts a user colour `c` into a subtle Oklab fill harmonious with `base`.
-pub(crate) fn adapt_fill(base: Color, c: Color, dark_lift: f32, light_drop: f32) -> Color {
-    let base_l = base.to_oklab()[0];
-    let dark = base_l < 0.5;
-    let [_, a, b, _] = c.to_oklab();
-    let chroma = a.hypot(b);
-    if chroma < 0.01 {
-        return oklab_mix(base, c, 0.2);
-    }
-    let scale = (chroma * 0.9).clamp(0.032, 0.075) / chroma;
-    let l = if dark { (base_l + dark_lift).min(0.42) } else { (base_l - light_drop).max(0.82) };
-    Color::from_oklab([l, a * scale, b * scale, base.a])
-}
-
-pub(crate) fn adapt_stroke(base: Color, c: Color, dark: bool) -> Color {
-    let [_, a, b, _] = c.to_oklab();
-    let chroma = a.hypot(b);
-    if chroma < 0.01 {
-        return oklab_mix(base, c, 0.35);
-    }
-    let scale = (chroma * 1.1).clamp(0.07, 0.13) / chroma;
-    Color::from_oklab([if dark { 0.58 } else { 0.60 }, a * scale, b * scale, 1.0])
-}
-
-pub(crate) fn oklab_mix(a: Color, b: Color, t: f32) -> Color {
-    let (a, b) = (a.to_oklab(), b.to_oklab());
-    Color::from_oklab([0, 1, 2, 3].map(|i| if i == 3 { a[3] } else { a[i] + (b[i] - a[i]) * t }))
-}
-
-pub(crate) fn parse_style_props(props: &str) -> NodeStyle {
-    let mut out = NodeStyle::default();
-    for part in props.split([',', ';']) {
-        let Some((k, v)) = part.split_once(':') else { continue };
-        let v = v.trim().trim_end_matches("!important").trim();
-        match k.trim() {
-            "fill" => out.fill = parse_color_spec(v),
-            "stroke" => out.stroke = parse_color_spec(v),
-            "color" => out.color = parse_color_spec(v),
-            _ => {}
-        }
-    }
-    out
-}
-
-pub(crate) fn parse_edge_style_props(props: &str) -> EdgeStyle {
-    let mut out = EdgeStyle::default();
-    for part in props.split([',', ';']) {
-        let Some((k, v)) = part.split_once(':') else { continue };
-        let v = v.trim().trim_end_matches("!important").trim();
-        match k.trim() {
-            "stroke" => out.stroke = parse_color_spec(v),
-            "stroke-width" => out.width = v.trim_end_matches("px").trim().parse::<f32>().ok().map(|w| w.clamp(0.75, 5.0)),
-            _ => {}
-        }
-    }
-    out
-}
-
-/// `#hex`, `rgb(r, g, b)`, `rgba(r, g, b, a)`, or a common CSS colour word.
-pub(crate) fn parse_color_spec(s: &str) -> Option<Color> {
-    let s = s.trim();
-    if let Some(c) = rune::color::hex(s) {
-        return Some(c);
-    }
-    let lower = s.to_ascii_lowercase();
-    if let Some(inner) = lower.strip_prefix("rgb(").or_else(|| lower.strip_prefix("rgba(")).and_then(|r| r.strip_suffix(')')) {
-        let nums: Vec<f32> = inner.split(',').filter_map(|p| p.trim().parse::<f32>().ok()).collect();
-        if nums.len() >= 3 {
-            let [r, g, b] = [nums[0], nums[1], nums[2]].map(|v| rune::color::srgb_decode((v / 255.0).clamp(0.0, 1.0)));
-            let a = nums.get(3).copied().unwrap_or(1.0).clamp(0.0, 1.0);
-            return Some(Color { r, g, b, a });
-        }
-    }
-    let hex = match lower.as_str() {
-        "red" | "crimson" | "salmon" | "lightcoral" | "pink" => "#ef4444",
-        "green" | "lightgreen" | "palegreen" | "emerald" | "lime" => "#22c55e",
-        "blue" | "lightblue" | "skyblue" | "dodgerblue" => "#3b82f6",
-        "yellow" | "lightyellow" | "gold" | "amber" | "orange" => "#eab308",
-        "purple" | "violet" | "lavender" | "magenta" => "#a855f7",
-        "cyan" | "aqua" | "teal" | "turquoise" => "#06b6d4",
-        "gray" | "grey" | "lightgray" | "lightgrey" | "silver" => "#9ca3af",
-        _ => return None,
+        Diagram::State(s) => graph::state::draw(s, paint, hover),
+        Diagram::Class(c) => graph::class::draw(c, paint, hover),
+        Diagram::Er(e) => graph::er::draw(e, paint, hover),
+        Diagram::Gantt(g) => chart::gantt::draw(g, paint),
+        Diagram::Pie(p) => chart::pie::draw(p, paint),
+        Diagram::Mindmap(m) => chart::mindmap::draw(m, paint),
+        Diagram::Timeline(t) => chart::timeline::draw(t, paint),
+        Diagram::Journey(j) => chart::journey::draw(j, paint),
+        Diagram::Git(g) => chart::git::draw(g, paint),
+        Diagram::Quadrant(q) => chart::quadrant::draw(q, paint),
+        Diagram::XyChart(x) => chart::xychart::draw(x, paint),
+        Diagram::Sankey(s) => chart::sankey::draw(s, paint),
+        Diagram::Block(b) => graph::block::draw(b, paint),
+        Diagram::Requirement(r) => graph::requirement::draw(r, paint, hover),
+        Diagram::C4(c) => graph::c4::draw(c, paint, hover),
     };
-    rune::color::hex(hex)
-}
-
-/// What follows keyword `w` and a space, trimmed.
-pub(crate) fn word<'a>(l: &'a str, w: &str) -> Option<&'a str> {
-    l.strip_prefix(w).filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)).map(str::trim)
-}
-
-/// A line split at `;` outside quotes and brackets (and never at an HTML entity's `;`).
-pub(crate) fn statements(line: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let (mut start, mut quoted, mut escaped, mut brackets) = (0usize, false, false, 0usize);
-    for (i, c) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if quoted {
-            match c {
-                '\\' => escaped = true,
-                '"' => quoted = false,
-                _ => {}
+    let Some(s) = drawn else {
+        return Err(if layered {
+            MermaidError::LayoutLimitExceeded {
+                diagram: parsed.kind,
             }
-            continue;
-        }
-        match c {
-            '"' => quoted = true,
-            '[' | '(' | '{' => brackets += 1,
-            ']' | ')' | '}' => brackets = brackets.saturating_sub(1),
-            ';' if brackets == 0 => {
-                out.push(&line[start..i]);
-                start = i + 1;
+        } else {
+            MermaidError::NoItems {
+                diagram: parsed.kind,
+                line: None,
+                statement: None,
             }
-            _ => {}
-        }
-    }
-    out.push(&line[start..]);
-    out.into_iter().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("%%")).collect()
+        });
+    };
+    Ok(s.with_title(parsed.title))
 }
-
-/// A byte cursor over one statement.
-pub(crate) struct Cur<'a> {
-    pub s: &'a str,
-    pub i: usize,
-}
-
-impl<'a> Cur<'a> {
-    pub fn new(s: &'a str) -> Self {
-        Cur { s, i: 0 }
-    }
-    pub fn rest(&self) -> &'a str {
-        &self.s[self.i..]
-    }
-    pub fn peek(&self) -> Option<char> {
-        self.rest().chars().next()
-    }
-    pub fn peek2(&self) -> Option<char> {
-        self.rest().chars().nth(1)
-    }
-    pub fn bump(&mut self) {
-        if let Some(c) = self.peek() {
-            self.i += c.len_utf8();
-        }
-    }
-    pub fn eat(&mut self, t: &str) -> bool {
-        let hit = self.rest().starts_with(t);
-        if hit {
-            self.i += t.len();
-        }
-        hit
-    }
-    pub fn skip_ws(&mut self) {
-        while self.peek().is_some_and(char::is_whitespace) {
-            self.bump();
-        }
-    }
-    pub fn done(&self) -> bool {
-        self.i >= self.s.len()
-    }
-}
-
-#[cfg(test)]
-mod tests;

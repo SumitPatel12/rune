@@ -1,0 +1,309 @@
+//! Page entries and the state they retain before and after runtime initialization.
+
+mod lifecycle;
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::ColorScheme;
+use crate::app::shared_runtime::SharedWindowDefaults;
+#[cfg(target_os = "android")]
+use crate::frame::clock::FrameClock;
+#[cfg(target_os = "android")]
+use crate::platform::embed_frame::EmbedDamage;
+use crate::platform::target_hooks::{AndroidPageState, ErasedAndroidPage};
+#[cfg(target_os = "android")]
+use crate::render::Renderer;
+#[cfg(test)]
+use crate::runtime::SharedState;
+use crate::runtime::Waker;
+use crate::window::WindowHandle;
+#[cfg(test)]
+use crate::windows::WindowSpec;
+
+#[cfg(target_os = "android")]
+use crate::platform::android::ime_window::ImeWindow;
+
+use super::AndroidPage;
+
+/// Display, inset, and theme state shared across every page in the Android activity.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StackEnv {
+    pub(crate) viewport: (f32, f32),
+    pub(crate) scale: f32,
+    pub(crate) dark: bool,
+    pub(crate) safe_area: [f32; 4],
+    pub(crate) keyboard_inset: f32,
+    pub(crate) display_features: Option<Rc<[crate::DisplayFeature]>>,
+    pub(crate) touch_controls: bool,
+    pub(crate) touch_long_press: Option<f64>,
+    pub(crate) accent: crate::SystemAccent,
+    pub(crate) reduced_transparency: bool,
+    pub(crate) reduced_motion: bool,
+    pub(crate) increased_contrast: bool,
+    pub(crate) text_scale: f32,
+    pub(crate) languages: Option<Rc<[String]>>,
+    pub(crate) network_status: Option<crate::NetworkStatus>,
+    pub(crate) hour_cycle: Option<crate::HourCycle>,
+}
+
+impl Default for StackEnv {
+    fn default() -> Self {
+        Self {
+            viewport: (360.0, 800.0),
+            scale: 1.0,
+            dark: true,
+            safe_area: [0.0; 4],
+            keyboard_inset: 0.0,
+            display_features: None,
+            touch_controls: true,
+            touch_long_press: None,
+            accent: crate::SystemAccent::DEFAULT,
+            reduced_transparency: false,
+            reduced_motion: false,
+            increased_contrast: false,
+            text_scale: crate::platform::text_scale::DEFAULT,
+            languages: None,
+            network_status: None,
+            hour_cycle: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::platform::android) enum PageShellAction {
+    None,
+    Close,
+    UserCloseRequest,
+}
+
+/// Type-erased page entry created from a `WindowSpec<S>` / `AnyWindowSpec`.
+pub(crate) struct PageEntry(pub(in crate::platform::android) Box<dyn AndroidPage>);
+
+impl PageEntry {
+    pub(crate) fn from_erased(
+        erased: ErasedAndroidPage,
+        incoming: crate::open_url::incoming::Listeners,
+    ) -> Self {
+        Self(Box::new(TypedPage {
+            key: erased.key,
+            keep_running: erased.keep_running,
+            start_visible: erased.start_visible,
+            transparent: erased.transparent,
+            present_mode: erased.present_mode,
+            #[cfg(all(
+                not(target_arch = "wasm32"),
+                any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)
+            ))]
+            inspect_deny_input: erased.inspect_deny_input,
+            exclude_from_capture: erased.exclude_from_capture,
+            inhibit_shortcuts: erased.inhibit_shortcuts,
+            color_scheme: erased.color_scheme,
+            prewarm_effects: erased.prewarm_effects,
+            prewarm_effects_explicit: erased.prewarm_effects_explicit,
+            prewarm_shaders: erased.prewarm_shaders,
+            handle: erased.handle,
+            shared_waker: Arc::new(|| {}),
+            shared_defaults: erased.shared_defaults,
+            on_created: erased.on_created,
+            on_window: erased.on_window,
+            on_window_released: erased.on_window_released,
+            on_ready: erased.on_ready,
+            frame_reports: erased.frame_reports,
+            observability: erased.observability,
+            #[cfg(target_os = "android")]
+            gpu_telemetry: None,
+            saved_state_delivered: false,
+            state: erased.state,
+            #[cfg(target_os = "android")]
+            clipboard: crate::clipboard::Client::default(),
+            #[cfg(target_os = "android")]
+            frame_capture: crate::frame::capture::CaptureClient::default(),
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
+            presented_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(target_os = "android")]
+            ime_window: ImeWindow::default(),
+            #[cfg(target_os = "android")]
+            clock: None,
+            #[cfg(target_os = "android")]
+            renderer: None,
+            #[cfg(target_os = "android")]
+            damage: EmbedDamage::default(),
+            #[cfg(target_os = "android")]
+            renderer_generation: 0,
+            #[cfg(target_os = "android")]
+            renderer_gpu_generation: 0,
+            env_touch_controls: true,
+            focused: false,
+            _incoming: incoming,
+            ready_notified: false,
+            announced: false,
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_spec<S: 'static>(
+        spec: WindowSpec<S>,
+        handle: Option<WindowHandle>,
+        secondary: bool,
+    ) -> Self {
+        let mut incoming = None;
+        let erased = ErasedAndroidPage::from_spec(spec, handle, secondary, &mut |sinks| {
+            incoming = Some(crate::open_url::incoming::listen_mobile(sinks));
+        });
+        Self::from_erased(erased, incoming.unwrap_or_default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_shared_spec<S: 'static>(
+        spec: crate::SharedWindowSpec<S>,
+        shared_state: Rc<SharedState<S>>,
+        handle: WindowHandle,
+    ) -> Self {
+        Self::from_erased(
+            ErasedAndroidPage::from_shared_spec(spec, shared_state, handle),
+            crate::open_url::incoming::Listeners::default(),
+        )
+    }
+}
+
+pub(super) struct TypedPage {
+    pub(super) key: String,
+    pub(super) keep_running: bool,
+    pub(super) start_visible: bool,
+    pub(super) transparent: bool,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(super) present_mode: Option<rune_gpu::PresentMode>,
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)
+    ))]
+    pub(super) inspect_deny_input: bool,
+    pub(super) exclude_from_capture: bool,
+    pub(super) inhibit_shortcuts: bool,
+    color_scheme: ColorScheme,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(super) prewarm_effects: crate::PrewarmEffects,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(super) prewarm_effects_explicit: bool,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(super) prewarm_shaders: Vec<crate::ShaderSpec>,
+    pub(super) handle: WindowHandle,
+    shared_waker: Waker,
+    shared_defaults: Option<SharedWindowDefaults>,
+    on_created: Option<Box<dyn FnOnce(WindowHandle)>>,
+    on_window: Option<crate::app::OnWindow>,
+    on_window_released: Option<crate::app::OnWindow>,
+    on_ready: Option<crate::app::OnWindow>,
+    pub(super) frame_reports: crate::frame::encoded::FrameReports,
+    pub(super) observability: crate::frame::stage::HostObservability,
+    #[cfg(target_os = "android")]
+    pub(super) gpu_telemetry: Option<Box<crate::platform::android::surface::AndroidGpuTelemetry>>,
+    pub(super) saved_state_delivered: bool,
+    pub(super) state: Box<dyn AndroidPageState>,
+    #[cfg(target_os = "android")]
+    pub(super) clipboard: crate::clipboard::Client,
+    #[cfg(target_os = "android")]
+    pub(super) frame_capture: crate::frame::capture::CaptureClient,
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
+    pub(super) presented_frames: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(target_os = "android")]
+    pub(super) ime_window: ImeWindow,
+    #[cfg(target_os = "android")]
+    pub(super) clock: Option<FrameClock>,
+    #[cfg(target_os = "android")]
+    pub(super) renderer: Option<Renderer>,
+    #[cfg(target_os = "android")]
+    pub(super) damage: EmbedDamage,
+    #[cfg(target_os = "android")]
+    pub(super) renderer_generation: u64,
+    #[cfg(target_os = "android")]
+    pub(super) renderer_gpu_generation: u64,
+    env_touch_controls: bool,
+    focused: bool,
+    _incoming: crate::open_url::incoming::Listeners,
+    ready_notified: bool,
+    announced: bool,
+}
+
+impl TypedPage {
+    #[inline]
+    pub(super) fn note_input_dispatch_now(&mut self) {
+        if self.frame_reports.wants_input_clock() {
+            self.frame_reports.note_input_dispatch(crate::time::now());
+        }
+    }
+
+    pub(super) fn set_inhibit_shortcuts_inner(&mut self, inhibit: bool) -> bool {
+        self.inhibit_shortcuts = inhibit;
+        self.handle.set_inhibit_shortcuts_state(inhibit);
+        let status = if inhibit {
+            crate::ShortcutsInhibitStatus::Unsupported
+        } else {
+            crate::ShortcutsInhibitStatus::Inactive
+        };
+        if let Some(core) = self.state.core_mut() {
+            let _ = core.set_inhibit_shortcuts(inhibit);
+            let _ = core.host.window_inhibit_shortcuts.take();
+            return core.sync_shortcuts_inhibit_status(status);
+        }
+        false
+    }
+
+    pub(super) fn sync_tx_inhibit_shortcuts_inner(&mut self) {
+        if let Some(inhibit) = self
+            .state
+            .core_mut()
+            .and_then(|core| core.host.window_inhibit_shortcuts.take())
+        {
+            let _ = self.set_inhibit_shortcuts_inner(inhibit);
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+impl TypedPage {
+    pub(super) fn commit_content_inner(
+        &mut self,
+        mime: &str,
+        bytes: Vec<u8>,
+        link_uri: Option<&str>,
+        env: StackEnv,
+        wake: &Waker,
+    ) -> bool {
+        self.note_input_dispatch_now();
+        self.ensure_runtime_inner(env, wake);
+        let Some(core) = self.state.core() else {
+            return false;
+        };
+        let was_animating = core.animating
+            || self.state.compositor_animating()
+            || core.frame.compositor_redraw_requested();
+        let mut bytes = Some(bytes);
+        let mut accepted = false;
+        self.state.with_driver(&mut |core, app| {
+            if core.commit_generation() == 0 {
+                core.frame(app, 0.0);
+            }
+            if let Some(bytes) = bytes.take() {
+                accepted = crate::platform::android::commit_content::dispatch_commit_content_core(
+                    core, app, mime, bytes, link_uri,
+                );
+            }
+            if accepted {
+                crate::platform::embed_frame::flush_requests_with(core, app, true);
+            }
+        });
+        if accepted {
+            if let Some(core) = self.state.core_mut() {
+                self.clipboard.flush_core(core);
+            }
+            if !was_animating
+                && let Some(clock) = &mut self.clock
+            {
+                clock.hold(crate::time::now());
+            }
+        }
+        accepted
+    }
+}

@@ -1,0 +1,284 @@
+//! Pending web island specs (`PendingIsland`), builders from `App<S>` / `WebIsland<S>`,
+//! and the public `rune::web::mount_island` entry point.
+
+use std::sync::Arc;
+
+use crate::app::{IslandControl, IslandHandle, OnWindow, SharedCore};
+use crate::{App, Env};
+
+use crate::platform::target_hooks::web::app::{ErasedWebApp, QueuedWebIsland};
+
+use super::super::app::{StartFn, StartedWebApp, wrap_start_with_startup_drain};
+use super::super::web_math::islands::IslandRegistry;
+use super::super::page;
+
+/// Deferred island waiting to bind its `<canvas id="…">` onto the running browser event loop.
+pub(crate) struct PendingIsland {
+    pub(super) id: u64,
+    pub(super) canvas_id: String,
+    pub(super) window_key: String,
+    pub(super) title: &'static str,
+    pub(super) size: (f32, f32),
+    pub(super) fit_height: bool,
+    pub(super) transparent: bool,
+    pub(super) srgb_blend: bool,
+    pub(super) prewarm_effects: crate::PrewarmEffects,
+    pub(super) click_through_empty: bool,
+    pub(super) preserve_host_focus: bool,
+    pub(super) keep_awake: bool,
+    pub(super) inhibit_shortcuts: bool,
+    pub(super) confirm_leave: bool,
+    pub(super) ambient_period: Option<std::time::Duration>,
+    pub(super) unfocused_period: Option<std::time::Duration>,
+    pub(super) rest_after: std::time::Duration,
+    pub(super) web_idle_surface_reconfigure: Option<std::time::Duration>,
+    pub(super) cpu_first: crate::CpuFirst,
+    pub(super) gpu_loss_policy: crate::GpuLossPolicy,
+    pub(super) gpu: Option<crate::render::Gpu>,
+    pub(super) font_urls: Vec<String>,
+    pub(super) late_font_urls: Vec<String>,
+    pub(super) on_demand_fonts: Vec<crate::text::LazyFont>,
+    pub(super) on_ready: Option<OnWindow>,
+    /// `App::on_frame_encoded` (independent `App` island) or `WebIsland::on_frame_encoded`
+    /// (shared-state sibling island).
+    pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
+    pub(super) on_gpu_fallback: Option<crate::app::OnGpuFallback>,
+    pub(super) shared: Arc<SharedCore>,
+    pub(super) independent_shared: bool,
+    pub(super) independent_quit_unmounts: bool,
+    pub(super) control: Arc<IslandControl>,
+    pub(super) compositor_features: rune_gpu::Features,
+    pub(super) extra_windows: Vec<PendingIsland>,
+    #[cfg(debug_assertions)]
+    pub(super) dev_state_key: Option<String>,
+    start: StartFn,
+}
+
+
+impl PendingIsland {
+    pub(in crate::platform::web) fn from_queued(q: QueuedWebIsland) -> Self {
+        Self {
+            id: q.id,
+            window_key: q.canvas_id.clone(),
+            canvas_id: q.canvas_id,
+            title: "",
+            size: q.size,
+            fit_height: q.fit_height,
+            transparent: q.transparent,
+            srgb_blend: q.srgb_blend,
+            prewarm_effects: q.prewarm_effects,
+            click_through_empty: q.click_through_empty,
+            preserve_host_focus: q.preserve_host_focus,
+            keep_awake: q.keep_awake,
+            inhibit_shortcuts: q.inhibit_shortcuts,
+            confirm_leave: false,
+            ambient_period: None,
+            unfocused_period: None,
+            rest_after: crate::window::rest::REST_AFTER,
+            web_idle_surface_reconfigure: q.web_idle_surface_reconfigure,
+            cpu_first: q.cpu_first,
+            gpu_loss_policy: crate::GpuLossPolicy::Recover,
+            gpu: None,
+            font_urls: Vec::new(),
+            late_font_urls: Vec::new(),
+            on_demand_fonts: Vec::new(),
+            on_ready: q.on_ready,
+            on_frame_encoded: q.on_frame_encoded,
+            on_gpu_fallback: None,
+            shared: q.shared,
+            independent_shared: false,
+            independent_quit_unmounts: false,
+            control: q.control,
+            compositor_features: rune_gpu::Features::empty(),
+            extra_windows: Vec::new(),
+            #[cfg(debug_assertions)]
+            dev_state_key: None,
+            start: q.start,
+        }
+    }
+
+    pub(super) fn start(
+        self,
+        fonts: Vec<Vec<u8>>,
+        viewport: (f32, f32),
+        env: Env,
+        wake: crate::Waker,
+        live_wake: crate::Waker,
+    ) -> StartedWebApp {
+        (self.start)(fonts, viewport, env, wake, live_wake)
+    }
+}
+
+/// Converts an independent `App<S>` into a `PendingIsland` bound to `canvas_id`.
+pub(crate) fn pending_from_app<S: 'static>(
+    canvas_id: String,
+    window_key: String,
+    app: App<S>,
+    control: Arc<IslandControl>,
+    independent_quit_unmounts: bool,
+) -> Result<PendingIsland, String> {
+    pending_from_erased(
+        canvas_id,
+        window_key,
+        ErasedWebApp::from_app(app),
+        control,
+        independent_quit_unmounts,
+    )
+}
+
+/// Converts a type-erased independent `ErasedWebApp` into a `PendingIsland` bound to `canvas_id`.
+pub(crate) fn pending_from_erased(
+    canvas_id: String,
+    window_key: String,
+    mut app: ErasedWebApp,
+    control: Arc<IslandControl>,
+    independent_quit_unmounts: bool,
+) -> Result<PendingIsland, String> {
+    if let Err(err) = IslandRegistry::validate_canvas_id(&canvas_id) {
+        control.fail(err.clone());
+        return Err(err);
+    }
+    if !app.web_overlays.is_empty() {
+        let err = "web inline islands do not support overlays yet; attach overlays to the main App";
+        control.fail(err);
+        app.fail_pending_islands(err);
+        return Err(err.into());
+    }
+    if let Err(err) = app.check() {
+        control.fail(err.clone());
+        return Err(err);
+    }
+    let ErasedWebApp {
+        title,
+        size,
+        web_automation,
+        fit_height,
+        transparent,
+        click_through_empty,
+        preserve_host_focus,
+        srgb_blend,
+        prewarm_effects,
+        keep_awake,
+        inhibit_shortcuts,
+        confirm_leave,
+        ambient_period,
+        unfocused_period,
+        rest_after,
+        web_idle_surface_reconfigure,
+        cpu_first,
+        gpu_loss_policy,
+        font_urls,
+        late_font_urls,
+        on_demand_fonts,
+        on_ready,
+        on_frame_encoded,
+        on_gpu_fallback,
+        gpu,
+        compositor_features,
+        shared,
+        windows: raw_windows,
+        #[cfg(debug_assertions)]
+        has_dev_state,
+        launcher,
+        ..
+    } = app;
+    let mut extra_windows = Vec::with_capacity(raw_windows.len());
+    for window in raw_windows {
+        let (cid, wkey, child_app, child_ctrl) = window.into_web_island()?;
+        extra_windows.push(pending_from_erased(cid, wkey, child_app, child_ctrl, false)?);
+    }
+    let automation = super::super::app::resolve_web_automation(web_automation);
+    #[cfg(debug_assertions)]
+    let dev_state_key =
+        has_dev_state.then(|| super::super::dev_state::storage_key(title, Some(&canvas_id)));
+    #[cfg(debug_assertions)]
+    let restore_key = dev_state_key.clone();
+    let start = wrap_start_with_startup_drain(launcher.into_start(
+        Some(window_key.clone()),
+        automation,
+        keep_awake,
+        inhibit_shortcuts,
+        #[cfg(debug_assertions)]
+        restore_key,
+    ));
+    Ok(PendingIsland {
+        id: control.id(),
+        canvas_id,
+        window_key,
+        title,
+        size,
+        fit_height,
+        transparent,
+        srgb_blend,
+        prewarm_effects,
+        click_through_empty,
+        preserve_host_focus,
+        keep_awake,
+        inhibit_shortcuts,
+        confirm_leave,
+        ambient_period,
+        unfocused_period,
+        rest_after,
+        web_idle_surface_reconfigure,
+        cpu_first,
+        gpu_loss_policy,
+        gpu,
+        font_urls,
+        late_font_urls,
+        on_demand_fonts,
+        on_ready,
+        on_frame_encoded,
+        on_gpu_fallback,
+        shared,
+        independent_shared: true,
+        independent_quit_unmounts,
+        control,
+        compositor_features,
+        extra_windows,
+        #[cfg(debug_assertions)]
+        dev_state_key,
+        start,
+    })
+}
+
+/// Mounts an independent Rune island into `<canvas id="canvas_id">` on the current web page.
+///
+/// Shares the page's single winit event loop (and WebGPU device when active) with any already
+/// running Rune app or sibling islands. Returns an [`crate::AppHandle<S>`] for driving updates
+/// and an [`IslandHandle`] whose [`IslandHandle::unmount`] tears down only this island without
+/// affecting sibling islands.
+pub fn mount_island<S: 'static>(
+    canvas_id: impl Into<String>,
+    mut app: App<S>,
+) -> Result<(crate::AppHandle<S>, IslandHandle), String> {
+    super::super::panic_hook::install();
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::time::install_browser_clock();
+    super::super::segmenter::install();
+    let canvas_id = canvas_id.into();
+    IslandRegistry::validate_canvas_id(&canvas_id)?;
+    let app_handle = app.handle();
+    let island_handle = IslandHandle::new(canvas_id.clone());
+    app_handle.shared.bind_web_island(&island_handle);
+    app.canvas_id = Some(canvas_id.clone());
+    app.full_viewport = false;
+    app.web_document = false;
+    let window_key = app.window_key.clone().unwrap_or_else(|| canvas_id.clone());
+    let pending = pending_from_app(
+        canvas_id,
+        window_key,
+        app,
+        island_handle.inner.clone(),
+        true,
+    )?;
+    match page::try_attach_island(pending) {
+        Ok(res) => {
+            res?;
+            Ok((app_handle, island_handle))
+        }
+        Err(pending) => {
+            super::super::spawn_island_host(pending)?;
+            Ok((app_handle, island_handle))
+        }
+    }
+}

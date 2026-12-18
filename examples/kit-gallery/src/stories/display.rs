@@ -2,6 +2,10 @@
 
 use super::*;
 
+mod a11y;
+
+pub(super) use a11y::{a11y_aria_properties, list_delegated_a11y};
+
 // Card, List, Accordion, Collapsible
 
 fn card(k: &Kit, accent: Option<rune::Color>, icon: Option<&'static rune::Icon>) -> El {
@@ -83,11 +87,11 @@ fn accordion_content(k: &Kit, s: &str, padded: bool) -> El {
 
 /// The web story's `value="first"` arrives as a control arg and renders closed; so does this.
 pub(super) fn accordion_basic(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
-    let open = s.picked("acc", "").to_owned();
+    let open = s.picked("acc", "");
     let pick = |v: &'static str| {
         move |s: &mut G| {
-            let cur = s.picked("acc", "").to_owned();
-            s.pick.insert("acc".into(), if cur == v { String::new() } else { v.into() });
+            let next = if s.picked("acc", "") == v { String::new() } else { v.into() };
+            s.pick.insert("acc".into(), next);
         }
     };
     col().w(420.0).gap(8.0).child(
@@ -249,6 +253,31 @@ pub(super) fn keybind_symbols(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
     c
 }
 
+/// Single-character keycaps upper-cased by default vs authored case kept with `keep_case()`.
+pub(super) fn keybind_keep_case(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
+    let line = |name: &str, v: KeybindVariant, keep: bool| {
+        let cap = |keys: &[&str]| {
+            let kb = Keybind::new(keys).variant(v);
+            if keep { kb.keep_case().build(k) } else { kb.build(k) }
+        };
+        row()
+            .gap(16.0)
+            .center_y()
+            .child(text(name).w(96.0).font(TextStyle::new(11.0, 440.0).lh(16.0)).color(k.c.text_faint))
+            .child(cap(&["g"]))
+            .child(cap(&["g", "g"]))
+            .child(cap(&["G"]))
+            .child(cap(&["Shift", "g"]))
+            .child(cap(&["Shift", "G"]))
+    };
+    col()
+        .gap(12.0)
+        .child(line("Default", KeybindVariant::Neutral, false))
+        .child(line("keep_case", KeybindVariant::Neutral, true))
+        .child(line("Ghost", KeybindVariant::Ghost, false))
+        .child(line("Ghost keep_case", KeybindVariant::Ghost, true))
+}
+
 pub(super) fn spinner_basic(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
     row().child(Spinner::new().build(k))
 }
@@ -311,6 +340,112 @@ pub(super) fn segmented_controlled(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
         )
 }
 
+/// Rich `SegmentedControl`: per-segment icons, trailing count badge and status dot, hover
+/// tooltips with keyboard shortcuts, icon-only segments, and `as_tabs()` with `controls()`
+/// wired to a `tabpanel`.
+pub(super) fn segmented_rich(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
+    let view: usize = s.picked("seg-rich", "0").parse().unwrap_or(0).min(3);
+    let icon_view: usize = s.picked("seg-icons", "0").parse().unwrap_or(0).min(2);
+    let tab: usize = s.picked("seg-tabs", "0").parse().unwrap_or(0).min(2);
+    let tab_copy = [
+        "General preferences: language, startup screen and default workspace.",
+        "Network settings: proxy configuration and TLS certificate store.",
+        "Security warning: 1 pending signing key rotation requires review.",
+    ][tab];
+    let dot = |color| el().size(6.0, 6.0).radius(3.0).fill(color).a11y_hidden();
+
+    col()
+        .gap(16.0)
+        .items_start()
+        .child(
+            col()
+                .gap(6.0)
+                .items_start()
+                .child(text("Icons, trailing badge & status dot, shortcut tooltips").font(k.ty.small_medium).color(k.c.text_weak))
+                .child(
+                    SegmentedControl::new(&["Comments", "Checks", "Sound", "Versions"], Some(view))
+                        .label("Inspector view")
+                        .icons(&[Some(&ic::COMMENT), Some(&ic::CIRCLE_CHECK), Some(&glyphs::MIC), Some(&ic::ARCHIVE)])
+                        .trailing(0, Badge::new("3").build(k))
+                        .trailing(1, dot(k.c.danger.fg))
+                        .help(0, "Review comments")
+                        .shortcut(0, "cmd+1")
+                        .help(1, "CI checks")
+                        .shortcut(1, "cmd+2")
+                        .description(1, "2 failing checks")
+                        .help(2, "Sound alerts")
+                        .shortcut(2, "cmd+3")
+                        .help(3, "Version history")
+                        .shortcut(3, "cmd+4")
+                        .fit()
+                        .on_pick(|s: &mut G, i: usize, _: &mut Tx| {
+                            s.pick.insert("seg-rich".into(), i.to_string());
+                        })
+                        .build(k)
+                        .key("seg-rich"),
+                ),
+        )
+        .child(
+            col()
+                .gap(6.0)
+                .items_start()
+                .child(text("Icon-only segments (tooltip names each segment)").font(k.ty.small_medium).color(k.c.text_weak))
+                .child(
+                    SegmentedControl::new(&["", "", ""], Some(icon_view))
+                        .label("Layout mode")
+                        .icons(&[Some(&ic::BULLET_LIST), Some(&ic::CODE), Some(&ic::TERMINAL)])
+                        .help(0, "List")
+                        .shortcut(0, "cmd+1")
+                        .help(1, "Code")
+                        .shortcut(1, "cmd+2")
+                        .help(2, "Terminal")
+                        .shortcut(2, "cmd+3")
+                        .fit()
+                        .on_pick(|s: &mut G, i: usize, _: &mut Tx| {
+                            s.pick.insert("seg-icons".into(), i.to_string());
+                        })
+                        .build(k)
+                        .key("seg-icons"),
+                ),
+        )
+        .child(
+            col()
+                .w(360.0)
+                .gap(8.0)
+                .items_start()
+                .child(text("Tablist mode (.as_tabs() + .controls())").font(k.ty.small_medium).color(k.c.text_weak))
+                .child(
+                    SegmentedControl::new(&["General", "Network", "Security"], Some(tab))
+                        .label("Settings sections")
+                        .icons(&[Some(&ic::SETTINGS_GEAR), Some(&ic::GLOBE), Some(&ic::SHIELD)])
+                        .trailing(2, dot(k.c.warning.fg))
+                        .description(2, "1 security warning")
+                        .controls(0, "seg-tabpanel")
+                        .controls(1, "seg-tabpanel")
+                        .controls(2, "seg-tabpanel")
+                        .as_tabs()
+                        .width(None)
+                        .on_pick(|s: &mut G, i: usize, _: &mut Tx| {
+                            s.pick.insert("seg-tabs".into(), i.to_string());
+                        })
+                        .build(k)
+                        .key("seg-tabs"),
+                )
+                .child(
+                    col()
+                        .key("seg-tabpanel")
+                        .role("tabpanel")
+                        .label("Settings section details")
+                        .w_full()
+                        .padding(10.0)
+                        .radius(k.radius.md)
+                        .fill(k.c.layer_01)
+                        .border(1.0, k.c.border_weak)
+                        .child(text(tab_copy).font(k.ty.small).color(k.c.text_base).wrap()),
+                ),
+        )
+}
+
 /// A copy label and countdown, sans and mono. Each press of "Roll" advances one step:
 /// "Copy password" → "Copied, clears in 0:30" → "… 0:29", and the countdown "0:30" → "0:29" → ….
 pub(super) fn rolling_text_basic(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
@@ -341,4 +476,15 @@ pub(super) fn rolling_text_basic(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
         .child(line("Centred", row().w(260.0).center().child(RollingText::new("roll-centre", label).font(k.ty.body).build(k))))
         .child(line("Count", RollingText::new("count-sans", count.clone()).font(big).from(Edge::Top).build(k)))
         .child(line("", RollingText::new("count-mono", count).font(big.mono()).from(Edge::Top).build(k)))
+}
+
+/// `ScrollBarStyle::scroll_view`: the `@opencode/ui` ScrollView thumb, hidden at rest and shown while
+/// the pointer is over the list or it scrolls.
+pub(super) fn scroll_view_thumb(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
+    let rows = (1..=24).map(|i| row().key(format!("row{i}")).h(28.0).px(12.0).center_y()
+        .child(text(format!("Row {i}")).font(k.ty.ui_compact).color(k.c.text_base)));
+    col().key("list").w(240.0).h(180.0).radius(k.radius.md).fill(k.c.bg_base).border(1.0, k.c.border_weak)
+        .scroll(rune::ScrollSpec { stick_bottom: false })
+        .child(col().children(rows))
+        .scroll_bar_styled(ScrollBarStyle::scroll_view(k))
 }

@@ -4,22 +4,43 @@ version = "0.0.1"
 edition.workspace = true
 license.workspace = true
 description = "Real-time lighting for Rune UIs: SDF soft shadows, bevel normals, god rays and radiance-cascade GI over the frame's analytic primitives."
+autotests = false
+
+[features]
+# Live GPU resource counters (`Device::get_internal_counters`) for the bind-group test and `frame_bench`.
+test-gpu-counters = ["rune-gpu/test-gpu-counters"]
 
 [dependencies]
-rune-staging = { path = "../rune-staging" }
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "wgsl"] }
-bytemuck = { version = "1.25", features = ["derive"] }
+rune-gpu = { workspace = true }
+rune-staging = { workspace = true }
+bytemuck = { workspace = true }
 
-[target.'cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["vulkan", "dx12"] }
 
 [dev-dependencies]
-rune = { path = "../rune" }
-rune-fx = { path = "../rune-fx" }
-pollster = "1"
-# Live object counts for the bind group tests.
-wgpu = { version = "30", default-features = false, features = ["counters"] }
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
+rune = { workspace = true, default-features = true }
+rune-fx = { workspace = true }
+rune-gpu = { workspace = true, features = ["test-shader-archives"] }
+rune-core = { workspace = true }
+rune-wgsl = { workspace = true }
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+rune-window = { workspace = true, features = ["macos"] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+rune-window = { workspace = true, features = ["windows"] }
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dev-dependencies]
+rune-window = { workspace = true, features = ["wayland", "wayland-dlopen", "x11"] }
+
+[[example]]
+name = "frame_bench"
+required-features = ["test-gpu-counters"]
+
+[[test]]
+name = "builtin_shaders"
+
+[[test]]
+name = "render"
+path = "tests/render/main.rs"
 
 [lints]
 workspace = true

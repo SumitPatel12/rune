@@ -11,6 +11,8 @@ looks wrong:
   never-settles    still animating at the end of the run, long after the last input
   pop-in/pop-out   mounted or unmounted at full opacity with no transition
   cut-exit         unmounted partway through its fade (nothing leaves above opacity 0)
+  bad-handover     a recorded matched handover whose target was not born on the same frame,
+                   within 2 pt of the source's last drawn rect, or at its opacity
   jump             a rect edge moves far in one frame between still frames (no interpolation)
   step             one frame of a smooth motion moves much more than its neighbours
   sibling-jump     a jump in a sibling of something that just mounted or unmounted
@@ -45,6 +47,8 @@ from collections import defaultdict
 VISIBLE_OPACITY = 0.01
 POP_OPACITY = 0.5
 JUMP_PT = 12.0
+HANDOVER_RECT_PT = 2.0
+HANDOVER_OPACITY = 0.05
 # Frames at rest a motion segment bridges (see the segments in `analyze`).
 SEG_GAP = 2
 # A one-frame speed dip worth reporting: at least this many points a frame, and this share of
@@ -54,6 +58,7 @@ STALL_SHARE = 0.25
 MIN_AREA = 1.0
 ANIMATED = 1  # flags: a motion of its own (a spring, a stack, a loop) moves it this frame
 SCROLLING = 4  # flags: under a scroll viewport whose offset moved this frame
+LOOPING = 32  # flags: runs a loop of its own (a spinner, a sheen, a busy ring's dots)
 BLANK = 64  # flags: draws nothing and holds nothing (a hit or hover zone, a spacer)
 SETTLE_TAIL_MS = 250.0  # a motion's own sub-visible tail after it hides what it moves
 
@@ -132,6 +137,39 @@ def fmt_runs(rs, limit=4):
     return s + (f" (+{len(rs) - limit} more)" if len(rs) > limit else "")
 
 
+def centered_rotation_aabb(pts):
+    """True when `pts`'s bounding-box reversal is the symmetric AABB expansion/contraction of
+    centered rotation: monotonic center (cx, cy) against scroll, and both w and h bowing
+    outward within the rotated diagonal without dipping below their endpoints."""
+    if len(pts) < 3:
+        return False
+    w0, h0 = pts[0][3], pts[0][4]
+    w1, h1 = pts[-1][3], pts[-1][4]
+    if w0 <= 0 or h0 <= 0 or w1 <= 0 or h1 <= 0:
+        return False
+    diag = min(math.hypot(w0, h0), math.hypot(w1, h1))
+    w_min = w_max = w0
+    h_min = h_max = h0
+    prev_cx = pts[0][1] + w0 * 0.5
+    prev_cy = pts[0][2] + h0 * 0.5
+    tv_cx = tv_cy = 0.0
+    for p in pts[1:]:
+        w, hh = p[3], p[4]
+        w_min, w_max = min(w_min, w), max(w_max, w)
+        h_min, h_max = min(h_min, hh), max(h_max, hh)
+        cx, cy = p[1] + w * 0.5, p[2] + hh * 0.5
+        tv_cx += abs(cx - prev_cx)
+        tv_cy += abs(cy - prev_cy)
+        prev_cx, prev_cy = cx, cy
+    exc_cx = max(0.0, tv_cx - abs((pts[-1][1] + w1 * 0.5) - (pts[0][1] + w0 * 0.5)))
+    exc_cy = max(0.0, tv_cy - abs((pts[-1][2] + h1 * 0.5) - (pts[0][2] + h0 * 0.5)))
+    if exc_cx > 0.5 or exc_cy > 0.5:
+        return False
+    return (w_min >= min(w0, w1) - 0.25 and h_min >= min(h0, h1) - 0.25
+            and w_max > max(w0, w1) + 0.5 and h_max > max(h0, h1) + 0.5
+            and w_max <= diag + 0.5 and h_max <= diag + 0.5)
+
+
 def loop_ids(els, moved):
     """A loop (a spinner, a sheen, a busy ring's dots) keeps changing on most frames it's alive,
     as one element or as a group of siblings taking turns. Its wraps and turns are its design."""
@@ -144,6 +182,8 @@ def loop_ids(els, moved):
                 group_busy[els[id].parent].add(j)
     life = {e.id: len(e.hist) for e in els.values()}
     out = {id for id in busy if life.get(id, 0) >= 60 and len(busy[id]) >= 0.5 * life[id]}
+    # One the trace marks as running a loop of its own is one however briefly it shows.
+    out |= {e.id for e in els.values() if any(st[6] & LOOPING for st in e.hist)}
     groups = {p for p, ks in group_busy.items() if p in life and life[p] >= 60 and len(ks) >= 0.5 * life[p]}
     out |= {e.id for e in els.values() if e.parent in groups}
     # What a loop carries moves with it.
@@ -196,6 +236,7 @@ def analyze(path, script=None):
     inputs = []  # (frame, event)
     births = defaultdict(list)  # frame -> ids
     deaths = defaultdict(list)  # frame -> (id, last state)
+    handovers = []  # (frame, from_id, to_id, from_rect, to_rect)
     scrolled = defaultdict(set)  # frame -> containers (by path) of elements a scroll moved
     cpu = []
     changed_by_frame = []
@@ -245,6 +286,8 @@ def analyze(path, script=None):
                 e = els[id]
                 e.scrolled = (0.0, 0.0)
                 deaths[k].append((id, e.rect, e.op, seen(e, W, H) and not e.flags & BLANK))
+        for h in fr.get("handover", []):
+            handovers.append((k, h.get("from"), h.get("to"), h.get("from_rect"), h.get("to_rect")))
         for id in alive:
             e = els[id]
             vp = visible_part(e, W, H)
@@ -393,6 +436,77 @@ def analyze(path, script=None):
                              detail=f"still animating ({'+'.join(q.get('why', []))}) {((n - 1 - last_input) * dt_ms / 1000):.1f}s after the last input; "
                                     + ("busiest tracks: " + "; ".join(f"{short(nm)} {p} ×{c}" for (nm, p), c in top) if top else "no store tracks")))
 
+    at_frame = {}
+
+    def at(e, k):
+        if e is None:
+            return None
+        if e.id not in at_frame:
+            at_frame[e.id] = {st[0]: st for st in e.hist}
+        return at_frame[e.id].get(k)
+
+    # matched handovers: source dies on frame k as target mounts on frame k at the same rect and opacity
+    paired_deaths = set()
+    paired_births = set()
+    for k, from_id, to_id, _from_rect, _to_rect in handovers:
+        if k <= 0:
+            continue
+        fe = els.get(from_id) if from_id is not None else None
+        te = els.get(to_id) if to_id is not None else None
+        from_name = fe.name if fe is not None else f"#{from_id}"
+        to_name = short(te.name) if te is not None else f"#{to_id}"
+        src = at(fe, k - 1)
+        if src is None:
+            findings.append(dict(kind="bad-handover", element=from_name, frames=1, longest=1, at=str(k),
+                                 detail=f"matched handover to {to_name}: source was not mounted on frame {k - 1}"))
+            continue
+        if at(fe, k) is not None:
+            findings.append(dict(kind="bad-handover", element=from_name, frames=1, longest=1, at=str(k),
+                                 detail=f"matched handover to {to_name}: source did not unmount on frame {k}"))
+            continue
+        if te is None:
+            findings.append(dict(kind="bad-handover", element=from_name, frames=1, longest=1, at=str(k),
+                                 detail=f"matched handover to {to_name}: target never mounted"))
+            continue
+        if at(te, k - 1) is not None:
+            findings.append(dict(kind="bad-handover", element=from_name, frames=1, longest=1, at=str(k),
+                                 detail=f"matched handover to {to_name}: target was already mounted before frame {k}"))
+            continue
+        dst = at(te, k)
+        if dst is None:
+            late = next((st[0] for st in te.hist if st[0] > k), None)
+            detail = (f"matched handover to {to_name}: target arrived {late - k} frame(s) late (frame {late} instead of {k})"
+                      if late is not None else f"matched handover to {to_name}: target did not mount on frame {k}")
+            findings.append(dict(kind="bad-handover", element=from_name, frames=1, longest=1, at=str(k), detail=detail))
+            continue
+        prev = at(fe, k - 2) if k >= 2 else None
+        vel = [src[a] - prev[a] for a in (1, 2, 3, 4)] if prev is not None else [0.0, 0.0, 0.0, 0.0]
+        if max(abs(v) for v in vel) <= 0.5:
+            vel = [0.0, 0.0, 0.0, 0.0]
+        exp = [src[a] + vel[a - 1] for a in (1, 2, 3, 4)]
+        nxt = at(te, k + 1)
+        worst = 0.0
+        for a in range(4):
+            err = dst[a + 1] - exp[a]
+            if abs(err) <= HANDOVER_RECT_PT:
+                continue
+            smooth_start = False
+            if nxt is not None:
+                next_step = (nxt[a + 1] - dst[a + 1]) - vel[a]
+                smooth_start = err * next_step > 0.0 and abs(err) <= 0.5 * abs(next_step) + 1.0 and abs(err) <= JUMP_PT
+            if not smooth_start:
+                worst = max(worst, abs(err))
+        if worst > 0.0:
+            findings.append(dict(kind="bad-handover", element=from_name, frames=1, longest=1, at=str(k),
+                                 detail=f"matched handover to {to_name}: target jumped {worst:.1f}pt from ({exp[0]:.0f},{exp[1]:.0f} {exp[2]:.0f}×{exp[3]:.0f}) to ({dst[1]:.0f},{dst[2]:.0f} {dst[3]:.0f}×{dst[4]:.0f})"))
+            continue
+        if abs(dst[5] - src[5]) > HANDOVER_OPACITY:
+            findings.append(dict(kind="bad-handover", element=from_name, frames=1, longest=1, at=str(k),
+                                 detail=f"matched handover to {to_name}: opacity jumped {src[5]:.2f} → {dst[5]:.2f}"))
+            continue
+        paired_deaths.add((k, from_id))
+        paired_births.add((k, to_id))
+
     # pops
     def top_level(ids, k=None, table=None):
         # By path too: a layout-only parent (an untraced stack) breaks the id chain.
@@ -406,7 +520,7 @@ def analyze(path, script=None):
     for k, ids in births.items():
         for id in top_level(ids, k, births):
             e = els[id]
-            if id in loops:
+            if id in loops or (k, id) in paired_births:
                 continue
             h = [x for x in e.hist if x[0] >= k][:3]
             if not h:
@@ -428,7 +542,7 @@ def analyze(path, script=None):
         tops = set(top_level([i for i, *_ in items]))
         for id, rect, op, was_seen in items:
             # Leaving as its viewport scrolls (rows a jump left behind) is the scroll too.
-            if id not in tops or not was_seen or els[id].name.rpartition("/")[0] in scrolled[k]:
+            if id not in tops or not was_seen or (k, id) in paired_deaths or els[id].name.rpartition("/")[0] in scrolled[k]:
                 continue
             # Nothing unmounts above opacity 0: a fade cut short is a smaller pop.
             findings.append(dict(kind="pop-out" if op >= POP_OPACITY else "cut-exit", element=els[id].name, frames=1, longest=1, at=str(k),
@@ -447,12 +561,6 @@ def analyze(path, script=None):
     kids = defaultdict(list)
     for e in els.values():
         kids[e.parent].append(e)
-    at_frame = {}
-
-    def at(e, k):
-        if e.id not in at_frame:
-            at_frame[e.id] = {st[0]: st for st in e.hist}
-        return at_frame[e.id].get(k)
 
     def carries(e, k, edge, step, entering):
         """Whether something `e` holds shows on frames k - 1 and k and moves there by `step` with
@@ -610,6 +718,10 @@ def analyze(path, script=None):
                     seg.append(i)
                 elif not boundary and seg and h[i][0] - h[seg[-1]][0] <= SEG_GAP and i < len(h) - 1:
                     continue
+                # A move starts where it first shows: what it did before (laid out in a panel
+                # that hasn't opened yet) nobody saw.
+                while seg and (h[seg[0]][5] <= 0.05 or h[seg[0]][7] == 0 or not h[seg[0]][8]):
+                    seg.pop(0)
                 if (not moving or i == len(h) - 1) and len(seg) >= 4:
                     vals = [h[seg[0] - 1][edge]] + [h[j][edge] for j in seg]
                     vals = braking(e, h, seg, edge, vals)
@@ -632,8 +744,12 @@ def analyze(path, script=None):
                     reversals = sum(1 for a, b in zip(signs, signs[1:]) if a != b)
                     past = max(((v - rest) * math.copysign(1, travel) for v in vals), default=0) if abs(travel) > 0.5 else 0
                     k0, k1 = h[seg[0]][0], h[seg[-1]][0]
+                    seg_pts = [h[seg[0] - 1]] + [h[j] for j in seg]
+                    rot_aabb = (past > 1.0 or reversals >= 1) and centered_rotation_aabb(seg_pts)
                     found = len(findings)
-                    if past > 1.0:
+                    if rot_aabb:
+                        pass
+                    elif past > 1.0:
                         findings.append(dict(kind="overshoot", element=e.name, frames=k1 - k0 + 1, longest=k1 - k0 + 1, at=f"{k0}–{k1}",
                                              detail=f"{label} {start:.1f} → {rest:.1f}, overshoots by {past:.1f}pt ({100 * past / abs(travel):.0f}%)"))
                     elif reversals >= 2:
@@ -652,8 +768,8 @@ def analyze(path, script=None):
                         if back > 1.0:
                             findings.append(dict(kind="reversal", element=e.name, frames=k1 - k0 + 1, longest=k1 - k0 + 1, at=f"{k0}–{k1}",
                                                  detail=what))
-                    if len(findings) == found and abs(travel) > 0.5:
-                        stall = stalled(theirs, edge, [h[seg[0] - 1]] + [h[j] for j in seg], travel)
+                    if not rot_aabb and len(findings) == found and abs(travel) > 0.5:
+                        stall = stalled(theirs, edge, seg_pts, travel)
                         if stall and not wheeled & {stall[0] - 1, stall[0], stall[0] + 1}:
                             k, u = stall
                             findings.append(dict(kind="stall", element=e.name, frames=1, longest=1, at=str(k),
@@ -676,14 +792,23 @@ def analyze(path, script=None):
                 pts = [h[seg[0] - 1]] + [h[j] for j in seg]
                 # The route starts where a retarget's braking ends, as the edges' checks do.
                 pts = pts[max(len(pts) - len(braking(e, h, seg, edge, [p[edge] for p in pts])) for edge in (1, 2)):]
+                # So does a step the trace marks as designed (a column landing at its new width).
+                pts = pts[max((j for j in range(1, len(pts)) if (pts[j][6] >> 8) & 1), default=0):]
+                if len(pts) < 3:
+                    seg = [i] if boundary and changed else []
+                    continue
                 k0, k1 = pts[1][0], pts[-1][0]
                 hidden = all(p[5] <= 0.05 or not p[8] for p in pts)
                 held = any(pressing[p[0]] or p[6] & (4 | BLANK) for p in pts)
                 rides = all(p[0] in ph and p[0] - 1 in ph and abs((ph[p[0]][1] - ph[p[0] - 1][1]) - (p[1] - q[1])) < 0.05
                             and abs((ph[p[0]][2] - ph[p[0] - 1][2]) - (p[2] - q[2])) < 0.05 for q, p in zip(pts, pts[1:]))
                 if not (hidden or held or rides or interrupted(k0, k1)):
-                    route = sum(math.hypot(p[1] - q[1], p[2] - q[2]) for q, p in zip(pts, pts[1:]))
-                    chord = math.hypot(pts[-1][1] - pts[0][1], pts[-1][2] - pts[0][2])
+                    if centered_rotation_aabb(pts):
+                        xy = [(p[1] + p[3] * 0.5, p[2] + p[4] * 0.5) for p in pts]
+                    else:
+                        xy = [(p[1], p[2]) for p in pts]
+                    route = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(xy, xy[1:]))
+                    chord = math.hypot(xy[-1][0] - xy[0][0], xy[-1][1] - xy[0][1])
                     # Its own move on a moving parent (a chevron sliding along a row as the list
                     # scrolls) bends only by the parent's: straight against the parent is one path.
                     if all(p[0] in ph for p in pts):

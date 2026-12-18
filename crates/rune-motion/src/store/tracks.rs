@@ -1,8 +1,118 @@
 //! Which tracks moved in the last tick, and which are set to move.
-use super::{AnimationStore, TrackId};
+use super::{AnimationStore, TOUCH_LOG_CAP, TrackId};
 use crate::props::{NodeId, PropId};
 
+/// What a track is doing at this frame's time. The one place a hold is decided, so the tick,
+/// [`running`](AnimationStore::running) and
+/// [`waiting_until`](AnimationStore::waiting_until) can't disagree about whether frames are
+/// needed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Mode {
+    /// It moves now: sample it.
+    Moving,
+    /// Its delayed start is due, but the tick that applies it hasn't run: it moves now, and
+    /// still wants frames this instant.
+    Due,
+    /// It holds until a delayed start comes due at `due`, on its own clock's time.
+    Waiting { due: f64 },
+    /// It holds with nothing due: settled, and the tick retires it.
+    Settled,
+    /// It holds because its clock is stopped. It moves again when the clock does.
+    Frozen,
+}
+
+impl Mode {
+    /// Nothing on screen changes until something moves or wakes it, so no sample is needed.
+    /// [`Mode::Settled`] is excluded so `tick` always retires settled tracks and emits events.
+    pub(super) fn holds(self) -> bool {
+        matches!(self, Mode::Waiting { .. } | Mode::Frozen)
+    }
+}
+
 impl AnimationStore {
+    /// What track `t` is doing at this frame's time: the one derivation of its hold.
+    #[inline]
+    pub(super) fn mode(&self, t: usize) -> Mode {
+        if self.frozen(t) {
+            return Mode::Frozen;
+        }
+        let now = self.time_of(t);
+        let due = self.t_next_due[t];
+        if self.t_settle_at[t] > now {
+            return Mode::Moving;
+        }
+        if due > now {
+            return if due.is_finite() { Mode::Waiting { due } } else { Mode::Settled };
+        }
+        Mode::Due
+    }
+
+    /// The track's timing or pose just changed, so the next tick samples it again even though
+    /// it holds.
+    pub(super) fn resample(&mut self, t: usize) {
+        self.t_held[t] = false;
+    }
+
+    /// Whether track `id` is waiting on a delayed start with no segment moving yet.
+    pub(crate) fn is_waiting_to_start(&self, id: TrackId) -> bool {
+        if !self.contains(id) {
+            return false;
+        }
+        let t = id.index as usize;
+        let now = self.time_of(t);
+        self.t_settle_at[t] <= now && self.t_next_due[t].is_finite()
+    }
+
+    /// Applies any delayed pending segments on `id` that are due at its current clock time.
+    #[inline]
+    pub(crate) fn flush_due_track(&mut self, id: TrackId) {
+        if !self.contains(id) {
+            return;
+        }
+        let t = id.index as usize;
+        let now = self.time_of(t);
+        if self.t_next_due[t] <= now {
+            self.apply_due(t, now);
+        }
+    }
+}
+
+impl AnimationStore {
+    /// Monotonic count of filtered (spatial by default) deactivated/settled and ticked-`set`
+    /// touches appended to the bounded touch ring. Pass back to [`Self::touches_since`].
+    #[inline]
+    pub fn touch_seq(&self) -> u64 {
+        self.touch_seq
+    }
+
+    /// Returns `Some((head, tail))` covering every `(NodeId, PropId)` that settled, deactivated,
+    /// or was directly `set` and ticked since `since`, or `None` if more than the ring capacity
+    /// elapsed (callers should treat all tracked state as dirty). Allocation-free.
+    #[inline]
+    pub fn touches_since(&self, since: u64) -> Option<(&[(NodeId, PropId)], &[(NodeId, PropId)])> {
+        let count = self.touch_seq.wrapping_sub(since);
+        if count == 0 {
+            return Some((&[], &[]));
+        }
+        if count > TOUCH_LOG_CAP as u64 {
+            return None;
+        }
+        let len = count as usize;
+        let cap = self.touch_log.len();
+        let start = (since as usize) & (TOUCH_LOG_CAP - 1);
+        if len > cap || start >= cap {
+            return None;
+        }
+        if start + len <= cap {
+            Some((&self.touch_log[start..start + len], &[]))
+        } else if cap == TOUCH_LOG_CAP {
+            let first = cap - start;
+            Some((&self.touch_log[start..], &self.touch_log[..len - first]))
+        } else {
+            None
+        }
+    }
+
     /// Tracks sampled (or `set`) in the last tick: what changed on screen.
     pub fn touched(&self) -> impl Iterator<Item = (NodeId, PropId)> + '_ {
         self.touched_tracks().map(|(_, node, prop)| (node, prop))
@@ -24,16 +134,19 @@ impl AnimationStore {
         let mut first = f64::INFINITY;
         for &t in &self.active {
             let t = t as usize;
-            if self.frozen(t) {
-                continue;
+            match self.mode(t) {
+                Mode::Waiting { due } => {
+                    let now = self.time_of(t);
+                    let k = self.clock_scale(self.t_clock[t]) as f64;
+                    first = first.min(self.now + (due - now).max(0.0) / k);
+                }
+                // Due but not yet applied: wake now, as a delayed start that came due.
+                Mode::Due => first = first.min(self.now),
+                // A stopped clock never comes due on its own.
+                Mode::Frozen => {}
+                // Moving, or settled and about to be retired: frames are needed now.
+                Mode::Moving | Mode::Settled => return None,
             }
-            let now = self.time_of(t);
-            let due = self.t_next_due[t];
-            if self.t_settle_at[t] > now || !due.is_finite() {
-                return None;
-            }
-            let k = self.clock_scale(self.t_clock[t]) as f64;
-            first = first.min(self.now + (due - now).max(0.0) / k);
         }
         first.is_finite().then_some(first)
     }
@@ -44,6 +157,39 @@ impl AnimationStore {
             let m = &self.t_meta[id.index as usize];
             (id, m.node, m.prop)
         })
+    }
+
+    /// True when `node` currently owns at least one live track in this store.
+    #[inline]
+    pub(crate) fn has_node_tracks(&self, node: NodeId) -> bool {
+        if self.node_head.is_empty() {
+            return false;
+        }
+        let mut t = self.node_head.get(&node.0).copied().unwrap_or(super::NONE);
+        while t != super::NONE {
+            let meta = &self.t_meta[t as usize];
+            if meta.is_alive() {
+                return true;
+            }
+            t = meta.node_next;
+        }
+        false
+    }
+
+    /// Visits every live `(prop, track_id)` currently linked to `node`.
+    pub(crate) fn for_each_node_track(&self, node: NodeId, mut f: impl FnMut(PropId, TrackId)) {
+        if self.node_head.is_empty() {
+            return;
+        }
+        let mut t = self.node_head.get(&node.0).copied().unwrap_or(super::NONE);
+        while t != super::NONE {
+            let idx = t as usize;
+            let meta = self.t_meta[idx];
+            if meta.is_alive() {
+                f(meta.prop, self.id_of(idx));
+            }
+            t = meta.node_next;
+        }
     }
 }
 
@@ -58,6 +204,7 @@ impl AnimationStore {
             }
             let l = l0 + i;
             self.l_target[l] += d;
+            self.l_origin[l] += d;
             self.l_value[l] += d;
             let mut p = self.l_pending[l];
             while p != super::NONE {
@@ -65,6 +212,6 @@ impl AnimationStore {
                 p = self.pending[p as usize].next;
             }
         }
-        self.set_touched.push(TrackId { index: t as u32, generation: self.t_meta[t].generation });
+        self.mark_set_touched(t);
     }
 }

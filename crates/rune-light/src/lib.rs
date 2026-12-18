@@ -10,24 +10,55 @@
 //!    Optional "air" trace at the light's height for god rays.
 //! 4. **GI** (optional, quarter res): 2D radiance cascades; emitters light their neighbours, cards bounce.
 //! 5. **Composite** (full res): UI colour as albedo, bevel normals from the SDF, GGX highlights, rim hairlines,
-//!    contact AO, text with a contrast floor, soft shoulder, sRGB + dither.
+//!    contact AO, text with a contrast floor, and [`OutputResolve`] (default: opaque, SDR-referred soft shoulder even
+//!    on float targets, plus sRGB + dither on non-sRGB normalized targets).
 //!
 //! Zero lights and no emitters: [`LightRenderer::render`] records nothing and returns `false`; draw the UI as usual.
 
+// Deny `unsafe_code` at the crate root; every other module retains `#![forbid(unsafe_code)]`.
+// The sole `#[allow(unsafe_code)]` in this crate is the field-sum-verified `Pod`/`Zeroable`
+// implementation on public GPU ABI structs (`Prim`, `Light`, `Glass`, `GlassLight`) in `pod.rs`.
+#![deny(unsafe_code)]
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod abi_tests;
 pub mod cpu;
 pub mod glass;
 mod gpu;
+mod metal;
+#[cfg(test)]
+mod metal_tests;
+mod pod;
+mod prim;
 mod render;
+mod resolve;
+#[cfg(test)]
+mod resolve_tests;
+mod dxbc;
+#[cfg(test)]
+mod dxbc_tests;
+#[cfg(test)]
+mod size_tests;
+mod spv;
+#[cfg(test)]
+mod spv_tests;
 mod targets;
+mod timing;
 
 pub use glass::Glass;
+pub use glass::GlassCapacityError;
 pub use glass::GlassLight;
 pub use glass::GlassRenderer;
 pub use glass::GlassSettings;
-use gpu::{BindCache, bgl, bind, compute, gi_section, layout, module, texture, tv};
+pub use prim::Light;
+pub use prim::Prim;
+pub use resolve::OutputAlpha;
+pub use resolve::OutputResolve;
+pub use resolve::ResolveMode;
+use gpu::{BindCache, bgl, bind, compute, gi_module, layout, module, texture, tv};
 use targets::Targets;
 
-use bytemuck::{Pod, Zeroable};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const MAX_LIGHTS: usize = 8;
 pub const FLAG_OCCLUDER: u32 = 1;
@@ -35,217 +66,8 @@ pub const FLAG_EMISSIVE: u32 = 2;
 pub const FLAG_RAISED: u32 = 4;
 /// Seen only by the GI tracer's distance field: marks where [`Scene::emission`] may glow. Never a surface.
 pub const FLAG_GI_HINT: u32 = 8;
-
-/// One lit primitive, in device pixels. Mirrors Rune's `Instance` rect/radii plus lighting fields.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
-pub struct Prim {
-    /// x, y, w, h
-    pub rect: [f32; 4],
-    /// top-left, top-right, bottom-right, bottom-left
-    pub radii: [f32; 4],
-    /// bottom z, top z, bevel width, bevel height
-    pub z: [f32; 4],
-    /// gloss, roughness, flags, unused
-    pub mat: [f32; 4],
-    /// linear emitted radiance rgb (GI), unused
-    pub emit: [f32; 4],
-    /// albedo rgb for bounce, unused
-    pub albedo: [f32; 4],
-}
-
-impl Prim {
-    /// A flat surface (receives light, casts nothing).
-    pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Prim {
-        Prim {
-            rect: [x, y, w, h],
-            radii: [0.0; 4],
-            z: [0.0, 0.0, 0.0, 0.0],
-            mat: [0.0, 0.6, 0.0, 0.0],
-            emit: [0.0; 4],
-            albedo: [0.5, 0.5, 0.5, 0.0],
-        }
-    }
-
-    pub fn radius(mut self, r: f32) -> Prim {
-        self.radii = [r; 4];
-        self
-    }
-
-    pub fn radii(mut self, r: [f32; 4]) -> Prim {
-        self.radii = r;
-        self
-    }
-
-    /// Sit on a surface at height `z` (a chip on a card): the base for `raised`, and the receiver height.
-    pub fn on(mut self, z: f32) -> Prim {
-        self.z[0] = z;
-        self.z[1] = z;
-        self
-    }
-
-    /// Stand `height` px proud of its base and cast shadows.
-    pub fn raised(mut self, height: f32) -> Prim {
-        self.z[1] = self.z[0] + height;
-        self.set(FLAG_OCCLUDER, height > 0.0)
-    }
-
-    /// Float between `bottom` and `top` (a popover): its shadow detaches from it.
-    pub fn floating(mut self, bottom: f32, top: f32) -> Prim {
-        self.z[0] = bottom;
-        self.z[1] = top;
-        self.set(FLAG_OCCLUDER, true)
-    }
-
-    /// Bevel the edge: `width` px of rounded shoulder rising `height` px, for normals and highlights.
-    pub fn bevel(mut self, width: f32, height: f32) -> Prim {
-        self.z[2] = width;
-        self.z[3] = height;
-        self.set(FLAG_RAISED, width > 0.0)
-    }
-
-    pub fn gloss(mut self, gloss: f32, roughness: f32) -> Prim {
-        self.mat[0] = gloss;
-        self.mat[1] = roughness;
-        self
-    }
-
-    /// Glow with linear radiance `rgb` (feeds the GI pass; the pixel itself is never darkened).
-    pub fn emissive(mut self, rgb: [f32; 3]) -> Prim {
-        self.emit = [rgb[0], rgb[1], rgb[2], 0.0];
-        let on = rgb.iter().any(|c| *c > 0.0);
-        self.set(FLAG_EMISSIVE, on)
-    }
-
-    /// Turn this rect into a GI hint: the region where the extra emission texture may glow (around an electric
-    /// border, say), so the cascades' sphere tracing slows down there instead of stepping over it.
-    pub fn gi_hint(mut self) -> Prim {
-        self.mat[2] = FLAG_GI_HINT as f32;
-        self
-    }
-
-    pub fn albedo(mut self, rgb: [f32; 3]) -> Prim {
-        self.albedo = [rgb[0], rgb[1], rgb[2], 0.0];
-        self
-    }
-
-    pub fn flags(&self) -> u32 {
-        self.mat[2] as u32
-    }
-
-    fn set(mut self, flag: u32, on: bool) -> Prim {
-        let f = if on { self.flags() | flag } else { self.flags() & !flag };
-        self.mat[2] = f as f32;
-        self
-    }
-
-    /// From a Rune uber-quad instance's rect and radii (device px); lighting fields start flat.
-    pub fn from_rune(rect: [f32; 4], radii: [f32; 4]) -> Prim {
-        Prim::rect(rect[0], rect[1], rect[2], rect[3]).radii(radii)
-    }
-}
-
-/// A light, in device pixels. `z` is height above the UI plane.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
-pub struct Light {
-    /// x, y, z, source radius
-    pub pos: [f32; 4],
-    /// linear rgb × intensity, range
-    pub color: [f32; 4],
-    /// spot axis (unit), half-angle (0 = point)
-    pub axis: [f32; 4],
-    /// shafts, bulb glow, specular, softness
-    pub extra: [f32; 4],
-}
-
-impl Light {
-    pub fn point(x: f32, y: f32, z: f32) -> Light {
-        Light {
-            pos: [x, y, z, 12.0],
-            color: [1.0, 1.0, 1.0, 2400.0],
-            axis: [0.0, 0.0, -1.0, 0.0],
-            extra: [0.0, 0.0, 1.0, 1.0],
-        }
-    }
-
-    /// Linear colour; intensity is separate.
-    pub fn color(mut self, rgb: [f32; 3]) -> Light {
-        let i = self.intensity_of();
-        self.color[..3].copy_from_slice(&rgb);
-        self.intensity(i)
-    }
-
-    /// Irradiance 1.0 at 200 device px from the source (before n·l).
-    pub fn intensity(mut self, i: f32) -> Light {
-        let cur = self.intensity_of();
-        let s = if cur > 0.0 { i / cur } else { 0.0 };
-        if cur > 0.0 {
-            for c in &mut self.color[..3] {
-                *c *= s;
-            }
-        } else {
-            self.color[..3].copy_from_slice(&[i, i, i]);
-        }
-        self
-    }
-
-    fn intensity_of(&self) -> f32 {
-        self.color[0].max(self.color[1]).max(self.color[2])
-    }
-
-    /// Source radius: bigger sources throw softer, wider penumbrae and broader highlights.
-    pub fn radius(mut self, r: f32) -> Light {
-        self.pos[3] = r;
-        self
-    }
-
-    /// Where the light fades to nothing (windowed inverse square).
-    pub fn range(mut self, r: f32) -> Light {
-        self.color[3] = r;
-        self
-    }
-
-    /// Aim a torch-profile cone (Arcade's Outbreak beam) along `axis` with `half_angle` radians.
-    pub fn spot(mut self, axis: [f32; 3], half_angle: f32) -> Light {
-        let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt().max(1e-6);
-        self.axis = [axis[0] / l, axis[1] / l, axis[2] / l, half_angle];
-        self
-    }
-
-    /// God rays: in-scatter strength of the air term (flatland wedges at the light's height).
-    pub fn shafts(mut self, s: f32) -> Light {
-        self.extra[0] = s;
-        self
-    }
-
-    /// Show the source itself as a soft bloom.
-    pub fn bulb(mut self, g: f32) -> Light {
-        self.extra[1] = g;
-        self
-    }
-
-    pub fn specular(mut self, s: f32) -> Light {
-        self.extra[2] = s;
-        self
-    }
-
-    /// Multiplies the radius for shadows only.
-    pub fn softness(mut self, s: f32) -> Light {
-        self.extra[3] = s;
-        self
-    }
-
-    /// Scales the whole light (fade in/out: lights cool, never cut).
-    pub fn scaled(mut self, k: f32) -> Light {
-        for c in &mut self.color[..3] {
-            *c *= k;
-        }
-        self.extra[0] *= k;
-        self.extra[1] *= k;
-        self
-    }
-}
+/// Its own pixels skip lighting and show the designed colour; it still casts, occludes and glows into the GI.
+pub const FLAG_UNLIT: u32 = 16;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TextPolicy {
@@ -334,7 +156,7 @@ pub struct Scene<'a> {
     pub settings: Settings,
     /// Extra linear emission at output resolution (effect layers such as electric arcs) that enters the GI as
     /// glowing medium. Mark where it can be with [`Prim::gi_hint`] rects.
-    pub emission: Option<&'a wgpu::TextureView>,
+    pub emission: Option<&'a rune_gpu::TextureView>,
 }
 
 /// GPU time per pass in milliseconds (needs `Features::TIMESTAMP_QUERY`).
@@ -354,7 +176,7 @@ pub struct Timings {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy)]
 struct FrameU {
     sf: [f32; 4],
     gs: [f32; 4],
@@ -367,6 +189,57 @@ struct FrameU {
     ext: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Cascade {
+    n: u32,
+    count: u32,
+    merge: u32,
+    pad1: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<FrameU>() == 144);
+    assert!(std::mem::offset_of!(FrameU, sf) == 0);
+    assert!(std::mem::offset_of!(FrameU, gs) == 16);
+    assert!(std::mem::offset_of!(FrameU, ambient) == 32);
+    assert!(std::mem::offset_of!(FrameU, counts) == 48);
+    assert!(std::mem::offset_of!(FrameU, misc) == 64);
+    assert!(std::mem::offset_of!(FrameU, text) == 80);
+    assert!(std::mem::offset_of!(FrameU, gi) == 96);
+    assert!(std::mem::offset_of!(FrameU, bg) == 112);
+    assert!(std::mem::offset_of!(FrameU, ext) == 128);
+    assert!(std::mem::size_of::<Cascade>() == 16);
+    assert!(std::mem::offset_of!(Cascade, n) == 0);
+    assert!(std::mem::offset_of!(Cascade, count) == 4);
+    assert!(std::mem::offset_of!(Cascade, merge) == 8);
+    assert!(std::mem::offset_of!(Cascade, pad1) == 12);
+};
+
+impl FrameU {
+    #[inline]
+    const fn to_words(&self) -> [u32; 36] {
+        [
+            self.sf[0].to_bits(), self.sf[1].to_bits(), self.sf[2].to_bits(), self.sf[3].to_bits(),
+            self.gs[0].to_bits(), self.gs[1].to_bits(), self.gs[2].to_bits(), self.gs[3].to_bits(),
+            self.ambient[0].to_bits(), self.ambient[1].to_bits(), self.ambient[2].to_bits(), self.ambient[3].to_bits(),
+            self.counts[0], self.counts[1], self.counts[2], self.counts[3],
+            self.misc[0].to_bits(), self.misc[1].to_bits(), self.misc[2].to_bits(), self.misc[3].to_bits(),
+            self.text[0].to_bits(), self.text[1].to_bits(), self.text[2].to_bits(), self.text[3].to_bits(),
+            self.gi[0].to_bits(), self.gi[1].to_bits(), self.gi[2].to_bits(), self.gi[3].to_bits(),
+            self.bg[0].to_bits(), self.bg[1].to_bits(), self.bg[2].to_bits(), self.bg[3].to_bits(),
+            self.ext[0].to_bits(), self.ext[1].to_bits(), self.ext[2].to_bits(), self.ext[3].to_bits(),
+        ]
+    }
+}
+
+impl Cascade {
+    #[inline]
+    const fn to_words(&self) -> [u32; 4] {
+        [self.n, self.count, self.merge, self.pad1]
+    }
+}
+
 pub const CASCADES: u32 = 5;
 const QUERIES: u32 = 12 + 2 * CASCADES;
 const GI_SCALE: f32 = 0.125;
@@ -376,47 +249,56 @@ pub struct LightRenderer {
     pub height: u32,
     field_size: (u32, u32),
     gi_size: (u32, u32),
-    frame: wgpu::Buffer,
-    prims: wgpu::Buffer,
-    prim_cap: usize,
-    lights: wgpu::Buffer,
-    cascade_u: Vec<wgpu::Buffer>,
-    own_u: Vec<wgpu::Buffer>,
-    sampler: wgpu::Sampler,
-    gbuf_pipe: wgpu::RenderPipeline,
-    gbuf_bgl: wgpu::BindGroupLayout,
-    gbuf_bg: wgpu::BindGroup,
-    field_pipe: wgpu::ComputePipeline,
-    field_bgl: wgpu::BindGroupLayout,
-    shadow_pipe: wgpu::ComputePipeline,
-    gi_bg0: wgpu::BindGroup,
-    scene_pipe: wgpu::ComputePipeline,
-    scene_bgl: wgpu::BindGroupLayout,
-    cascade_pipe: wgpu::ComputePipeline,
-    cascade_bgl: wgpu::BindGroupLayout,
-    fluence_pipe: wgpu::ComputePipeline,
-    fluence_bgl: wgpu::BindGroupLayout,
-    comp_pipe: wgpu::RenderPipeline,
-    noop_pipe: wgpu::ComputePipeline,
-    comp_bgl: wgpu::BindGroupLayout,
-    black: wgpu::TextureView,
+    frame: rune_gpu::Buffer,
+    prims: rune_staging::GrowBuffer,
+    lights: rune_gpu::Buffer,
+    cascade_u: Vec<rune_gpu::Buffer>,
+    own_u: Vec<rune_gpu::Buffer>,
+    sampler: rune_gpu::Sampler,
+    gbuf_pipe: rune_gpu::RenderPipeline,
+    gbuf_bgl: rune_gpu::BindGroupLayout,
+    gbuf_bg: rune_gpu::BindGroup,
+    field_pipe: rune_gpu::ComputePipeline,
+    field_bgl: rune_gpu::BindGroupLayout,
+    shadow_pipe: rune_gpu::ComputePipeline,
+    gi_bg0: rune_gpu::BindGroup,
+    scene_pipe: rune_gpu::ComputePipeline,
+    scene_bgl: rune_gpu::BindGroupLayout,
+    cascade_pipe: rune_gpu::ComputePipeline,
+    cascade_bgl: rune_gpu::BindGroupLayout,
+    fluence_pipe: rune_gpu::ComputePipeline,
+    fluence_bgl: rune_gpu::BindGroupLayout,
+    comp_pipe: rune_gpu::RenderPipeline,
+    noop_pipe: rune_gpu::ComputePipeline,
+    comp_bgl: rune_gpu::BindGroupLayout,
+    black: rune_gpu::TextureView,
     /// One black view per cascade, for `inspect` before GI runs.
-    blacks: Vec<wgpu::TextureView>,
+    blacks: Vec<rune_gpu::TextureView>,
     t: Targets,
     /// Keyed on the prim buffer and the extra emission.
-    scene_bg: BindCache<(wgpu::Buffer, Option<wgpu::TextureView>)>,
+    scene_bg: BindCache<(rune_gpu::Buffer, Option<rune_gpu::TextureView>)>,
     /// Keyed on the prim buffer, base, text and fluence.
-    comp_bg: BindCache<(wgpu::Buffer, [wgpu::TextureView; 3])>,
-    query: Option<(wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer)>,
+    comp_bg: BindCache<(rune_gpu::Buffer, [rune_gpu::TextureView; 3])>,
+    /// Made on the first timed frame.
+    query: Option<(rune_gpu::QuerySet, rune_gpu::Buffer, rune_gpu::Buffer)>,
+    /// The device has `Features::TIMESTAMP_QUERY`.
+    timestamps: bool,
+    /// Record pass times: set by [`LightRenderer::set_timing`] or the first [`LightRenderer::read_timings`].
+    timing: AtomicBool,
+    /// Whether the last recorded frame wrote timestamps.
+    timed: bool,
     /// Whether the last timed frame ran GI; without it the GI queries aren't written.
     timed_gi: bool,
     /// Compute passes the last `render` recorded.
     compute_passes: u32,
     period: f32,
     staging: rune_staging::Staging,
-    /// Formats the composite can write; float formats get linear light, other non-sRGB formats get a manual sRGB
-    /// encode + dither.
-    pub output_format: wgpu::TextureFormat,
+    /// Target format the composite writes. Float formats (`Rgba16Float`, `Rgba32Float`) skip manual sRGB encode and
+    /// dither to store linear light; other non-sRGB formats receive manual sRGB encode + dither. Dynamic-range
+    /// tone mapping and alpha default to [`OutputResolve::SDR_OPAQUE`] (opaque `alpha = 1.0`, `0.8 -> 1.0` soft
+    /// shoulder) even on float targets; configure with [`LightRenderer::set_output_resolve`].
+    pub output_format: rune_gpu::TextureFormat,
+    output_resolve: OutputResolve,
     /// Also trace every cascade's own interval without the merge, for inspection ([`LightRenderer::inspect`]).
     pub inspect: bool,
 }
@@ -424,18 +306,18 @@ pub struct LightRenderer {
 /// The GI pass's intermediate buffers, for inspection and visualisation. All are `Rgba16Float`.
 pub struct Inspect<'a> {
     /// Half resolution: x occluder distance, y/z nearest occluder's z range, w distance to anything the GI sees.
-    pub field: &'a wgpu::TextureView,
+    pub field: &'a rune_gpu::TextureView,
     /// gi resolution: rgb σ·L of emitters, a σ.
-    pub emission: &'a wgpu::TextureView,
+    pub emission: &'a rune_gpu::TextureView,
     /// gi resolution: rgb coverage × bounce radiance, a card coverage.
-    pub occluders: &'a wgpu::TextureView,
+    pub occluders: &'a rune_gpu::TextureView,
     /// Per level, merged with every level above: probe (px, py) direction d at texel (px·b + d mod b, py·b + d / b),
     /// b = 2^(n+1); rgb radiance, a transmittance.
-    pub merged: &'a [wgpu::TextureView],
+    pub merged: &'a [rune_gpu::TextureView],
     /// Per level, its own interval only (valid when `inspect` was on for the frame).
-    pub own: &'a [wgpu::TextureView],
+    pub own: &'a [rune_gpu::TextureView],
     /// gi resolution fluence (cascade 0's directions averaged).
-    pub fluence: &'a wgpu::TextureView,
+    pub fluence: &'a rune_gpu::TextureView,
     /// Probe grid of cascade 0 in gi texels.
     pub gi_size: (u32, u32),
     /// Output px per gi texel.
@@ -443,71 +325,90 @@ pub struct Inspect<'a> {
     pub field_size: (u32, u32),
 }
 
+/// Clamp output dimensions to at least `1×1` and derive half-res `field_size` and 16-aligned `gi_size`.
+fn renderer_sizes(width: u32, height: u32) -> ((u32, u32), (u32, u32), (u32, u32)) {
+    let width = width.max(1);
+    let height = height.max(1);
+    let field_size = (width.div_ceil(2), height.div_ceil(2));
+    let gi_size = (width.div_ceil(8).div_ceil(16) * 16, height.div_ceil(8).div_ceil(16) * 16);
+    ((width, height), field_size, gi_size)
+}
+
 impl LightRenderer {
-    /// `width`×`height` device px output in `output_format`. Timestamps are recorded when the device has
-    /// `Features::TIMESTAMP_QUERY`.
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32, output_format: wgpu::TextureFormat) -> LightRenderer {
-        use wgpu::ShaderStages as S;
+    /// `width`×`height` device px output in `output_format` (zero dimensions are clamped to `1`). Pass times are
+    /// recorded only once timing is on ([`LightRenderer::set_timing`]) and the device has `Features::TIMESTAMP_QUERY`.
+    pub fn new(device: &rune_gpu::Device, queue: &rune_gpu::Queue, width: u32, height: u32, output_format: rune_gpu::TextureFormat) -> LightRenderer {
+        crate::metal::register_builtin_library();
+        crate::dxbc::register_builtin_library();
+        crate::spv::register_builtin_library();
+        use rune_gpu::ShaderStages as S;
         let c = S::COMPUTE;
         let f = S::FRAGMENT;
         let vf = S::VERTEX_FRAGMENT;
-        let frame = device.create_buffer(&wgpu::BufferDescriptor {
+        let frame = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("light frame"),
             size: std::mem::size_of::<FrameU>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let prim_cap = 256;
-        let prims = Self::prim_buffer(device, prim_cap);
-        let lights = device.create_buffer(&wgpu::BufferDescriptor {
+        let prims = rune_staging::GrowBuffer::new(
+            device,
+            "light prims",
+            rune_gpu::BufferUsages::STORAGE | rune_gpu::BufferUsages::COPY_DST,
+            std::mem::size_of::<Prim>(),
+            256,
+            0,
+        );
+        let lights = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("lights"),
             size: (MAX_LIGHTS * std::mem::size_of::<Light>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::STORAGE | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let cascade_buf = |n: u32, merge: u32| {
-            let b = device.create_buffer(&wgpu::BufferDescriptor {
+            let b = device.create_buffer(&rune_gpu::BufferDescriptor {
                 label: Some("cascade"),
-                size: 16,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                size: std::mem::size_of::<Cascade>() as u64,
+                usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            queue.write_buffer(&b, 0, bytemuck::cast_slice(&[n, CASCADES, merge, 0]));
+            let c = Cascade { n, count: CASCADES, merge, pad1: 0 };
+            queue.write_buffer(&b, 0, bytemuck::bytes_of(&c.to_words()));
             b
         };
-        let cascade_u: Vec<wgpu::Buffer> = (0..CASCADES).map(|n| cascade_buf(n, 1)).collect();
-        let own_u: Vec<wgpu::Buffer> = (0..CASCADES).map(|n| cascade_buf(n, 0)).collect();
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        let cascade_u: Vec<rune_gpu::Buffer> = (0..CASCADES).map(|n| cascade_buf(n, 1)).collect();
+        let own_u: Vec<rune_gpu::Buffer> = (0..CASCADES).map(|n| cascade_buf(n, 0)).collect();
+        let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("light linear"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: rune_gpu::FilterMode::Linear,
+            min_filter: rune_gpu::FilterMode::Linear,
             ..Default::default()
         });
 
         let gbuf_bgl = layout(device, "gbuf", &[bgl::uniform(0, vf), bgl::storage(1, vf)]);
         let gm = module(device, "light gbuffer", include_str!("shaders/gbuffer.wgsl"));
-        let gpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&gbuf_bgl)], immediate_size: 0 });
-        let gbuf_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let gpl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&gbuf_bgl)], immediate_size: 0 });
+        let gbuf_pipe = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
             label: Some("light gbuffer"),
             layout: Some(&gpl),
-            vertex: wgpu::VertexState { module: &gm, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            vertex: rune_gpu::VertexState { module: &gm, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            primitive: rune_gpu::PrimitiveState { topology: rune_gpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
             depth_stencil: None,
             multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(rune_gpu::FragmentState {
                 module: &gm,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
                 targets: &[
-                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba16Float, blend: None, write_mask: wgpu::ColorWrites::ALL }),
-                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R32Uint, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                    Some(rune_gpu::ColorTargetState { format: rune_gpu::TextureFormat::Rgba16Float, blend: None, write_mask: rune_gpu::ColorWrites::ALL }),
+                    Some(rune_gpu::ColorTargetState { format: rune_gpu::TextureFormat::R32Uint, blend: None, write_mask: rune_gpu::ColorWrites::ALL }),
                 ],
             }),
             multiview_mask: None,
             cache: None,
         });
 
-        let field_bgl = layout(device, "field", &[bgl::uniform(0, c), bgl::storage(1, c), bgl::store(2, wgpu::TextureViewDimension::D2)]);
+        let field_bgl = layout(device, "field", &[bgl::uniform(0, c), bgl::storage(1, c), bgl::store(2, rune_gpu::TextureViewDimension::D2)]);
         let fm = module(device, "light field", include_str!("shaders/field.wgsl"));
         let field_pipe = compute(device, "light field", &fm, "main", &[&field_bgl]);
 
@@ -520,8 +421,8 @@ impl LightRenderer {
                 bgl::f2(2, c),
                 bgl::sampler(3, c),
                 bgl::f2(4, c),
-                bgl::store(5, wgpu::TextureViewDimension::D2Array),
-                bgl::store(6, wgpu::TextureViewDimension::D2Array),
+                bgl::store(5, rune_gpu::TextureViewDimension::D2Array),
+                bgl::store(6, rune_gpu::TextureViewDimension::D2Array),
             ],
         );
         let sm = module(device, "light shadow", include_str!("shaders/shadow.wgsl"));
@@ -537,11 +438,11 @@ impl LightRenderer {
                 bgl::f2a(2, c),
                 bgl::f2(3, c),
                 bgl::sampler(4, c),
-                bgl::store(5, wgpu::TextureViewDimension::D2),
-                bgl::store(6, wgpu::TextureViewDimension::D2),
+                bgl::store(5, rune_gpu::TextureViewDimension::D2),
+                bgl::store(6, rune_gpu::TextureViewDimension::D2),
             ],
         );
-        let scene_pipe = compute(device, "gi scene", &module(device, "gi scene", &gi_section("scene")), "scene", &[&gi_bgl0, &scene_bgl]);
+        let scene_pipe = compute(device, "gi scene", &gi_module(device, "gi scene", "scene"), "scene", &[&gi_bgl0, &scene_bgl]);
         let cascade_bgl = layout(
             device,
             "gi cascade",
@@ -552,15 +453,15 @@ impl LightRenderer {
                 bgl::f2(3, c),
                 bgl::sampler(4, c),
                 bgl::f2(5, c),
-                bgl::store(6, wgpu::TextureViewDimension::D2),
+                bgl::store(6, rune_gpu::TextureViewDimension::D2),
                 bgl::f2(7, c),
             ],
         );
         let cascade_pipe =
-            compute(device, "gi cascade", &module(device, "gi cascade", &gi_section("cascades")), "cascade", &[&gi_bgl0, &cascade_bgl]);
-        let fluence_bgl = layout(device, "gi fluence", &[bgl::f2(0, c), bgl::store(1, wgpu::TextureViewDimension::D2)]);
+            compute(device, "gi cascade", &gi_module(device, "gi cascade", "cascades"), "cascade", &[&gi_bgl0, &cascade_bgl]);
+        let fluence_bgl = layout(device, "gi fluence", &[bgl::f2(0, c), bgl::store(1, rune_gpu::TextureViewDimension::D2)]);
         let fluence_pipe =
-            compute(device, "gi fluence", &module(device, "gi fluence", &gi_section("fluence")), "fluence", &[&gi_bgl0, &fluence_bgl]);
+            compute(device, "gi fluence", &gi_module(device, "gi fluence", "fluence"), "fluence", &[&gi_bgl0, &fluence_bgl]);
 
         let comp_bgl = layout(
             device,
@@ -581,19 +482,19 @@ impl LightRenderer {
             ],
         );
         let cm = module(device, "light composite", include_str!("shaders/composite.wgsl"));
-        let cpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&comp_bgl)], immediate_size: 0 });
-        let comp_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let cpl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&comp_bgl)], immediate_size: 0 });
+        let comp_pipe = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
             label: Some("light composite"),
             layout: Some(&cpl),
-            vertex: wgpu::VertexState { module: &cm, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            primitive: wgpu::PrimitiveState::default(),
+            vertex: rune_gpu::VertexState { module: &cm, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            primitive: rune_gpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(rune_gpu::FragmentState {
                 module: &cm,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: output_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(rune_gpu::ColorTargetState { format: output_format, blend: None, write_mask: rune_gpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
             cache: None,
@@ -602,35 +503,17 @@ impl LightRenderer {
         let noop_pipe = compute(device, "light ts marker", &module(device, "noop", "@compute @workgroup_size(1) fn noop() {}"), "noop", &[]);
         let gbuf_bg = bind(device, &gbuf_bgl, [frame.as_entire_binding(), prims.as_entire_binding()]);
         let gi_bg0 = bind(device, &gi_bgl0, [frame.as_entire_binding()]);
-        let black = texture(device, "light black", 1, 1, 1, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+        let black = texture(device, "light black", 1, 1, 1, rune_gpu::TextureFormat::Rgba16Float, rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST);
         queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &black, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            rune_gpu::TexelCopyTextureInfo { texture: &black, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
             &[0u8; 8],
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(1) },
-            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(1) },
+            rune_gpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         );
         let black = black.create_view(&Default::default());
 
-        let query = device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| {
-            let qs = device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("light ts"), ty: wgpu::QueryType::Timestamp, count: QUERIES });
-            let resolve = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("light ts resolve"),
-                size: QUERIES as u64 * 8,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let read = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("light ts read"),
-                size: QUERIES as u64 * 8,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            (qs, resolve, read)
-        });
-
-        let field_size = (width.div_ceil(2), height.div_ceil(2));
-        let gi_size = ((width.div_ceil(8)).div_ceil(16) * 16, (height.div_ceil(8)).div_ceil(16) * 16);
-        let t = Self::targets(device, width, height, field_size, &frame, &prims, &lights, &sampler, [&field_bgl, &shadow_bgl]);
+        let ((width, height), field_size, gi_size) = renderer_sizes(width, height);
+        let t = Self::targets(device, width, height, field_size, &frame, prims.buffer(), &lights, &sampler, [&field_bgl, &shadow_bgl]);
         LightRenderer {
             width,
             height,
@@ -638,7 +521,6 @@ impl LightRenderer {
             gi_size,
             frame,
             prims,
-            prim_cap,
             lights,
             cascade_u,
             own_u,
@@ -664,58 +546,22 @@ impl LightRenderer {
             t,
             scene_bg: BindCache::new(),
             comp_bg: BindCache::new(),
-            query,
+            query: None,
+            timestamps: device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY),
+            timing: AtomicBool::new(false),
+            timed: false,
             timed_gi: false,
             compute_passes: 0,
             period: queue.get_timestamp_period(),
             staging: rune_staging::Staging::new(device, queue),
             output_format,
+            output_resolve: OutputResolve::SDR_OPAQUE,
             inspect: false,
         }
     }
 
-    fn prim_buffer(device: &wgpu::Device, cap: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("light prims"),
-            size: (cap * std::mem::size_of::<Prim>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    }
-
-    /// Blocking read of the last submitted frame's pass times. Call after the encoder from `render` was submitted.
-    pub fn read_timings(&self, device: &wgpu::Device) -> Option<Timings> {
-        let (_, _, read) = self.query.as_ref()?;
-        let slice = read.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |r| r.expect("map timestamps"));
-        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
-        let ticks: Vec<u64> = {
-            let data = slice.get_mapped_range().ok()?;
-            bytemuck::cast_slice(&data).to_vec()
-        };
-        read.unmap();
-        let ms = |a: u32, b: u32| ticks[b as usize].saturating_sub(ticks[a as usize]) as f64 * self.period as f64 / 1e6;
-        let gi_ms = |a: u32, b: u32| if self.timed_gi { ms(a, b) } else { 0.0 };
-        let (field, shadows, total) = (ms(1, 2), ms(3, 4), ms(0, self.last_query()));
-        let gi_scene = gi_ms(5, 6);
-        let mut cascades = [0.0; CASCADES as usize];
-        for (n, c) in cascades.iter_mut().enumerate() {
-            *c = gi_ms(7 + 2 * n as u32, 8 + 2 * n as u32);
-        }
-        let fluence = gi_ms(7 + 2 * CASCADES, 8 + 2 * CASCADES);
-        let gi = gi_scene + cascades.iter().sum::<f64>() + fluence;
-        // The surface and composite render passes overlap the compute work on tile GPUs, so they are reported
-        // together as the rest of the frame.
-        Some(Timings { field, shadows, gi, gi_scene, cascades, fluence, raster: (total - field - shadows - gi).max(0.0), total })
-    }
-
-    /// The frame's closing timestamp: after the GI passes, or in the first GI slot when GI didn't run.
-    fn last_query(&self) -> u32 {
-        if self.timed_gi { QUERIES - 1 } else { 5 }
-    }
-
     /// The half-resolution visibility texture (2 layers × 4 lights), for debugging and the CPU reference check.
-    pub fn visibility_texture(&self) -> &wgpu::Texture {
+    pub fn visibility_texture(&self) -> &rune_gpu::Texture {
         &self.t.vis_tex
     }
 

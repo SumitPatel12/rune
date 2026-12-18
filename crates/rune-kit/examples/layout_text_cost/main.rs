@@ -23,8 +23,11 @@
 //!   notes sit next to a scrolling list.
 //! - `tree`: 80 keyed groups of 20 keyed rows (about 5,000 layout nodes) in a scroll view with
 //!   one layout read; each frame bumps one row's count and keeps that row on screen.
-//! - `memo-chat`: a three-pane workspace — a sidebar of 300 memo'd rows, an item page of memo'd
+//! - `memo-chat`: a three-pane workspace - a sidebar of 300 memo'd rows, an item page of memo'd
 //!   Markdown sections, and a chat of memo'd `virtual_rows` whose composer input changes per keystroke.
+//! - `md-stream`: the `memo-chat` workspace with a reply streaming into the chat's last row (a
+//!   streaming `Markdown`, memo'd by its length); each frame appends 12 bytes of it, as a model's
+//!   text pieces arrive. Only that row changes.
 //!
 //! `--mode time` (default) prints `METRIC case=.. metric=.. median=.. p95=.. mean=..` per measurement,
 //! and again as `case=..:commit` over only the frames that committed when not all of them did;
@@ -43,6 +46,7 @@ mod probe;
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::fmt::Write as _;
 
 use rune::text::TextSystem;
 use rune::{Color, Cx, El, Env, GrowthSpec, Ime, Runtime, ScrollSpec, TextEdit, TextStyle, col, row, text, text_input};
@@ -51,7 +55,7 @@ use rune_kit::{Badge, Button, ButtonVariant, Card, Kit, Markdown, MarkdownStyle,
 #[global_allocator]
 static ALLOC: probe::Probe = probe::Probe;
 
-const CASES: &[&str] = &["stack", "stack-same", "list", "edit", "md-resize", "md-resize-live", "md-same", "md-open", "md-virtual", "md-beside", "tree", "vlist-resize", "vlist-resize-live", "memo-chat"];
+const CASES: &[&str] = &["stack", "stack-same", "list", "edit", "md-resize", "md-resize-live", "md-same", "md-open", "md-virtual", "md-beside", "tree", "vlist-resize", "vlist-resize-live", "memo-chat", "md-stream"];
 const METRICS: &[&str] = &["cpu_ms", "view_ms", "commit_ms", "layout_ms", "text_ms", "paint_ms", "apply_ms", "allocs", "alloc_bytes", "shaped", "rebroken", "nodes", "view_runs"];
 thread_local! {
     static VIEWS: Cell<usize> = const { Cell::new(0) };
@@ -92,37 +96,47 @@ fn note(bytes: usize) -> String {
             }
         }).collect::<Vec<_>>().join(" ")
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(bytes + 1024);
     let mut section = 0;
     while out.len() < bytes {
         section += 1;
-        out += &format!("# Section {section}: {}\n\n", r.words(3));
+        write!(out, "# Section {section}: {}\n\n", r.words(3)).ok();
         for sub in 0..3 {
-            out += &format!("## {} {sub}\n\n", r.words(2));
+            write!(out, "## {} {sub}\n\n", r.words(2)).ok();
             for _ in 0..2 {
                 let n = 25 + r.next(60);
-                out += &rich(&mut r, n);
-                out += ".\n\n";
+                out.push_str(&rich(&mut r, n));
+                out.push_str(".\n\n");
             }
             for i in 0..4 + r.next(5) {
                 let n = 4 + r.next(10);
                 let item = rich(&mut r, n);
-                if sub % 2 == 0 { out += &format!("- {item}\n"); } else { out += &format!("{}. {item}\n", i + 1); }
+                if sub % 2 == 0 {
+                    writeln!(out, "- {item}").ok();
+                } else {
+                    writeln!(out, "{}. {item}", i + 1).ok();
+                }
             }
-            out += "\n";
+            out.push('\n');
             match r.next(3) {
                 0 => {
-                    out += "```rust\n";
+                    out.push_str("```rust\n");
                     for i in 0..5 + r.next(6) {
                         let (name, call) = (WORDS[r.next(WORDS.len())], WORDS[r.next(WORDS.len())]);
-                        out += &format!("    let {name}_{i} = {call}(\"{}\");\n", r.words(2));
+                        writeln!(out, "    let {name}_{i} = {call}(\"{}\");", r.words(2)).ok();
                     }
-                    out += "```\n\n";
+                    out.push_str("```\n\n");
                 }
-                1 => { let n = 12 + r.next(20); out += &format!("> {}\n\n", rich(&mut r, n)); }
+                1 => {
+                    let n = 12 + r.next(20);
+                    write!(out, "> {}\n\n", rich(&mut r, n)).ok();
+                }
                 _ => {
-                    for _ in 0..3 { let n = 3 + r.next(6); out += &format!("- [ ] {}\n", rich(&mut r, n)); }
-                    out += "\n";
+                    for _ in 0..3 {
+                        let n = 3 + r.next(6);
+                        writeln!(out, "- [ ] {}", rich(&mut r, n)).ok();
+                    }
+                    out.push('\n');
                 }
             }
         }
@@ -313,6 +327,8 @@ struct MemoChat {
     chat_keys: Vec<String>,
     picked: usize,
     composer: TextEdit,
+    /// `md-stream`'s reply so far, shown as the chat's last row while it streams.
+    reply: Option<String>,
 }
 
 fn memo_side_row(r: &SideRow, i: usize, picked: bool, k: &Kit) -> El {
@@ -352,13 +368,22 @@ fn memo_chat_view(s: &MemoChat, _: &mut Cx<MemoChat>) -> El {
     let chat_list = col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: true }).child(
         col().key("chat-rows").w_full().px(12.0).py(12.0).gap(10.0).growth(GrowthSpec::default())
             .virtual_rows(
-                s.chat.len(),
+                s.chat.len() + usize::from(s.reply.is_some()),
                 56.0,
-                |s: &MemoChat, i| Cow::Borrowed(s.chat_keys[i].as_str()),
-                |s: &MemoChat, i| rune::memo(s.chat_keys[i].as_str(), 0u64, || {
-                    col().w_full().padding(8.0).radius(8.0).fill(Color::WHITE.alpha(0.04))
-                        .child(Markdown::new(s.chat[i].as_str()).render(&s.md_style))
-                }),
+                |s: &MemoChat, i| Cow::Borrowed(s.chat_keys.get(i).map_or("reply", String::as_str)),
+                |s: &MemoChat, i| match (s.chat.get(i), &s.reply) {
+                    (Some(md), _) => rune::memo(s.chat_keys[i].as_str(), 0u64, || {
+                        col().w_full().padding(8.0).radius(8.0).fill(Color::WHITE.alpha(0.04))
+                            .child(Markdown::new(md.as_str()).render(&s.md_style))
+                    }),
+                    (None, reply) => {
+                        let reply = reply.as_deref().unwrap_or_default();
+                        rune::memo("reply", reply.len(), || {
+                            col().w_full().padding(8.0).radius(8.0).fill(Color::WHITE.alpha(0.04))
+                                .child(Markdown::new(reply).streaming(true).render(&s.md_style))
+                        })
+                    }
+                },
             )
             .virtual_rows_version(0u64),
     );
@@ -396,7 +421,7 @@ fn memo_chat_state(src: &str) -> MemoChat {
     let mut composer = TextEdit::new("Draft reply: ");
     composer.focused = true;
     composer.set_caret(composer.text.len());
-    MemoChat { kit: Kit::neutral(true), md_style: MarkdownStyle::neutral(true), side, notes, chat, chat_keys, picked: 0, composer }
+    MemoChat { kit: Kit::neutral(true), md_style: MarkdownStyle::neutral(true), side, notes, chat, chat_keys, picked: 0, composer, reply: None }
 }
 
 fn fonts() -> TextSystem {
@@ -447,7 +472,7 @@ fn report(case: &str, rows: &[Vec<f64>]) {
 fn summarize(case: &str, rows: &[Vec<f64>]) {
     for (m, name) in METRICS.iter().enumerate() {
         let mut v: Vec<f64> = rows.iter().map(|r| r[m]).collect();
-        v.sort_by(f64::total_cmp);
+        v.sort_unstable_by(f64::total_cmp);
         let p95 = v[((v.len() - 1) as f64 * 0.95).round() as usize];
         let mean = v.iter().sum::<f64>() / v.len() as f64;
         println!("METRIC case={case} metric={name} median={:.4} p95={p95:.4} mean={mean:.4} n={}", v[v.len() / 2], v.len());
@@ -519,15 +544,14 @@ fn run(case: &str, tag: u32, kb: usize, meta: &mut Vec<String>) -> Vec<Vec<f64>>
             let widths = (1..=300).map(|i| 900.0 - i as f32).chain((1..=300).map(|i| 600.0 + i as f32));
             widths.map(|w| timed(&mut rt, tag, |rt| rt.set_viewport((w, 900.0), 2.0))).collect()
         }
-        "md-open" => {
-            let rows = (0..10).map(|_| {
+        "md-open" => (0..10)
+            .map(|_| {
                 let fonts = fonts();
                 let state = Md { src: src.clone(), style: MarkdownStyle::neutral(true) };
                 let mut rt = Runtime::with_text(state, md_view, (900.0, 900.0), Env::new(true, 2.0), fonts);
                 timed(&mut rt, tag, |_| {})
-            }).collect();
-            rows
-        }
+            })
+            .collect(),
         "md-virtual" | "md-beside" => {
             let mut rt = runtime(md_rows_state(&src, case == "md-beside"), md_rows_view, (1100.0, 900.0));
             let x = if case == "md-beside" { 700.0 } else { 550.0 };
@@ -565,6 +589,19 @@ fn run(case: &str, tag: u32, kb: usize, meta: &mut Vec<String>) -> Vec<Vec<f64>>
                 }
             })).collect()
         }
+        "md-stream" => {
+            let mut rt = runtime(MemoChat { reply: Some(String::new()), ..memo_chat_state(&src) }, memo_chat_view, (1440.0, 860.0));
+            probe::snapshot(tag);
+            meta.push(census(&rt, case, heap0));
+            // 12 bytes a frame for 600 frames: about 7 KB of reply, its paragraphs, lists and code.
+            let mut at = 0;
+            (0..600).map(|_| timed(&mut rt, tag, |rt| {
+                let end = (at + 12..).find(|&e| src.is_char_boundary(e)).unwrap_or(src.len()).min(src.len());
+                let piece = &src[at..end];
+                at = end;
+                rt.update(|s, _| s.reply.get_or_insert_default().push_str(piece));
+            })).collect()
+        }
         other => panic!("unknown case {other}; one of {CASES:?}"),
     }
 }
@@ -576,7 +613,7 @@ fn main() {
     probe::init(mode == "heap");
     let repeat: usize = value("--repeat").map_or(1, |s| s.parse().expect("--repeat N"));
     let kb: usize = value("--kb").map_or(50, |s| s.parse().expect("--kb 50"));
-    let cases: Vec<String> = value("--case").map_or(CASES.iter().map(|c| c.to_string()).collect(), |c| c.split(',').map(String::from).collect());
+    let cases: Vec<String> = value("--case").map_or_else(|| CASES.iter().map(|c| c.to_string()).collect(), |c| c.split(',').map(String::from).collect());
     if cfg!(debug_assertions) { eprintln!("layout_text_cost: debug build; time a --profile perf build"); }
     let sampler = (mode == "sample").then(|| probe::Sampler::start(200));
     let mut meta = Vec::new();

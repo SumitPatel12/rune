@@ -1,0 +1,117 @@
+use crate::layout::rich::TextInput;
+use crate::{Alignment, TextStyle, TextSystem};
+
+use super::line_breaks;
+
+#[test]
+fn line_breaks_are_deterministic_across_calls_and_paragraphs() {
+    let sample = "alpha beta gamma delta";
+    let breaks_a = line_breaks(sample, 0..sample.len(), &[]);
+    let breaks_b = line_breaks(sample, 0..sample.len(), &[]);
+    assert_eq!(breaks_a, breaks_b);
+    assert_eq!(breaks_a, vec![6, 11, 17]);
+
+    for text in [
+        "Short prose line one.",
+        "Another paragraph with several words.",
+        "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย",
+    ] {
+        let breaks = line_breaks(text, 0..text.len(), &[]);
+        assert!(breaks.iter().all(|&b| b > 0 && b < text.len() && text.is_char_boundary(b)));
+    }
+
+    let mut ts = TextSystem::default();
+    let multi_paragraph = "A short prose paragraph designed to end with a lone word.\n\
+                           Another prose paragraph crafted to leave a tiny tail.";
+    let mut input = TextInput::plain(multi_paragraph, &[], TextStyle::new(14.0, 400.0).lh(20.0));
+    input.pretty = true;
+    for max_width in [160.0, 190.0, 220.0] {
+        let laid = ts.layout_for_spec(&input, 1.0, Some(max_width), Alignment::Start);
+        assert!(laid.len() >= 4, "expected both paragraphs to wrap at width {max_width}");
+    }
+}
+
+#[test]
+fn line_breaks_respect_span_and_no_wrap_ranges() {
+    let text = "prefix alpha beta gamma suffix";
+    let start = "prefix ".len();
+    let end = text.len() - " suffix".len();
+    let all = line_breaks(text, start..end, &[]);
+    let expected_beta = "prefix alpha ".len();
+    let expected_gamma = "prefix alpha beta ".len();
+    assert_eq!(all, vec![expected_beta, expected_gamma]);
+
+    // A no-wrap range covering `alpha beta` suppresses the break before `beta` while keeping the
+    // break right at the range's end (before `gamma`).
+    let filtered = line_breaks(text, start..end, &[(start, expected_gamma)]);
+    assert_eq!(filtered, vec![expected_gamma]);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn southeast_asian_line_breaks_match_engine_dictionaries() {
+    #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    crate::segmenter::install();
+
+    fn engine_soft_breaks(text: &str) -> Vec<usize> {
+        let mut analyzer = crate::engine::Analyzer::default();
+        let mut analysis = crate::engine::Analysis::default();
+        analyzer.analyze(
+            text,
+            crate::engine::BaseDirection::Auto,
+            crate::engine::AnalysisMode::default(),
+            crate::engine::LineBreakConfig::default(),
+            &[],
+            &mut analysis,
+        );
+        text.char_indices()
+            .zip(analysis.info.iter())
+            .filter_map(|((byte, _), info)| info.is_soft_wrap_before().then_some(byte))
+            .collect()
+    }
+
+    for (script, sample) in [
+        ("Thai", "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย"),
+        ("Lao", "ພາສາລາວເປັນພາສາທາງການຂອງປະເທດລາວ"),
+        ("Khmer", "ភាសាខ្មែរជាភាសាផ្លូវការរបស់ប្រទេសកម្ពុជា"),
+        ("Burmese", "မြန်မာဘာသာစကားသည်မြန်မာနိုင်ငံ၏ရုံးသုံးဘာသာစကားဖြစ်သည်"),
+    ] {
+        let pretty_breaks = line_breaks(sample, 0..sample.len(), &[]);
+        let engine_breaks = engine_soft_breaks(sample);
+        if cfg!(target_vendor = "apple")
+            || !engine_breaks.is_empty()
+        {
+            assert!(
+                !pretty_breaks.is_empty(),
+                "{script}: expected dictionary line-break opportunities in {sample:?}",
+            );
+        }
+        assert_eq!(
+            pretty_breaks, engine_breaks,
+            "{script}: pretty line breaks must match engine line-dictionary opportunities",
+        );
+    }
+
+    // Verify `no_wrap_ranges` suppresses interior SEA break opportunities as well.
+    let thai = "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย";
+    let all_thai = line_breaks(thai, 0..thai.len(), &[]);
+    if let Some(&first_break) = all_thai.first() {
+        let suppressed = line_breaks(thai, 0..thai.len(), &[(0, first_break + 3)]);
+        assert!(
+            !suppressed.contains(&first_break),
+            "no_wrap_ranges must suppress SEA break at {first_break}: {suppressed:?}",
+        );
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[test]
+fn non_complex_targets_keep_rule_based_line_segmenter() {
+    let thai = "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย";
+    assert!(
+        line_breaks(thai, 0..thai.len(), &[]).is_empty(),
+        "browser wasm32 without compiled ICU4X line dictionaries stays on the non-complex segmenter",
+    );
+    let latin = "one two three";
+    assert_eq!(line_breaks(latin, 0..latin.len(), &[]), vec![4, 8]);
+}

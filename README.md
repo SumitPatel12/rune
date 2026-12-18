@@ -1,6 +1,6 @@
 # Rune
 
-A native GPU-rendered Rust UI framework for macOS, Windows, Linux and the web, with its own renderer, text, layout and springs.
+A native GPU-rendered Rust UI framework for macOS, Windows, Linux, iOS, Android and the web, with its own renderer, text, layout and springs.
 
 Every app can run headless, so an agent can render to PNG, dump the element tree and drive it with scripted input.
 
@@ -42,23 +42,65 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 
 ## Use it with your agent
 
-Give your coding agent this repo. Have it start from [`examples/hello`](examples/hello) and [`crates/rune/README.md`](crates/rune/README.md), then check its own work headlessly by rendering PNGs and inspecting the element tree.
+Give your coding agent this repo. Have it start from [`examples/hello`](examples/hello), the [examples index](examples/README.md), and [`crates/rune/README.md`](crates/rune/README.md), then check its own work headlessly by rendering PNGs and inspecting the element tree.
 
 > Build me a <thing> with Rune (github.com/anomalyco/rune). Start from examples/hello and check your work headlessly.
 
 ## Add it
 
 ```toml
+[dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 ```
 
-Rune is pre-release. Pin a rev of `dev`; `dev` is never rewritten.
+Rune is pre-release. Pin a rev of `dev`; `dev` is never rewritten. Rune ships zero vendored crates
+and requires no `[patch.crates-io]` entries in downstream workspaces. See
+[Depending on Rune](crates/rune/README.md#depending-on-rune) for details. To build from an internal
+mirror or without network, see
+[From a mirror or without network](crates/rune/README.md#from-a-mirror-or-without-network); every
+Rune line must use the same URL as well as the same `rev`, and
+[`scripts/check_rune_pins.py`](scripts/check_rune_pins.py) checks that on each bump.
 
-[Docs](crates/rune/README.md) · [Components](crates/rune-kit/README.md) · [Examples](examples) · [Changelog](CHANGELOG.md)
+On Windows, the MSVC toolchain (`x86_64-pc-windows-msvc`, rustup's default) needs only the Visual
+Studio C++ build tools rustup asks for. The GNU toolchain (`x86_64-pc-windows-gnu`) also needs
+MinGW-w64's binutils on `PATH`: `windows-link` imports with `raw-dylib`, rustc makes those import
+libraries with `dlltool` on GNU targets, and the `dlltool` in rustup's `rust-mingw` can't run
+without an `as` it doesn't ship ([rust-lang/rust#140704](https://github.com/rust-lang/rust/issues/140704)).
+Install [MSYS2](https://www.msys2.org), run `pacman -S mingw-w64-ucrt-x86_64-binutils`, and put
+`C:\msys64\ucrt64\bin` on `PATH` (or build with `RUSTFLAGS=-Cdlltool=C:\msys64\ucrt64\bin\dlltool.exe`).
+
+### Development builds on crates.io
+
+Pinning a `dev` git revision above remains the supported way to use Rune. Maintainers stage, verify,
+and publish 30-crate `0.0.0-dev.N` development snapshots under `rune-ui` (with `[lib] name = "rune"`,
+eighteen `rune-ui-*` internal crates, five vendored forks, and six public companion crates:
+`rune-ui-register` / `rune_register`, `rune-ui-highlights` / `rune_highlights`,
+`rune-ui-headless` / `rune_headless`, `rune-ui-mermaid` / `rune_mermaid`,
+`rune-ui-kit-core` / `rune_kit_core`, and `rune-ui-kit` / `rune_kit`) using
+`scripts/publish-crates.sh --version <ver> --rev <rev>` (dry run by default; `--publish --wait`
+uploads in dependency order without modifying committed manifests). Consumers of `rune-ui` and its companion crates need no `[patch.crates-io]` entries.
+
+### CLI (`rune`)
+
+Install the cross-platform CLI (`crates/rune-cli`) to scaffold new projects, verify Rune pins, run the guarded hot-reload / watch-and-restart dev loop, and build signed desktop packages without Bash or Python:
+
+```sh
+cargo install --git https://github.com/anomalyco/rune --rev <dev rev> rune-cli
+rune new my-app
+cd my-app
+rune dev
+rune bundle
+```
+
+See [`crates/rune-cli/README.md`](crates/rune-cli/README.md) for `rune new`, `rune dev`, `rune bundle`, `rune check`, `rune doctor`, and `rune.toml` / `[package.metadata.rune.*]` options.
+
+[Docs](crates/rune/README.md) · [Migrating from React](REACT.md) · [Moving from Electron](ELECTRON.md) · [CLI](crates/rune-cli/README.md) · [Components](crates/rune-kit/README.md) · [Live Component Gallery](https://anoma.ly/rune/components/) · [Examples](examples) · [Changelog](CHANGELOG.md)
 
 ## Contributing
 
 We don't take pull requests. Have your agent [open an issue](https://github.com/anomalyco/rune/issues)
 describing the bug or idea, and our agents usually turn it around fast.
 
-MIT, © Anomaly.
+To report a security vulnerability privately, see [SECURITY.md](SECURITY.md) — please do not open a public issue.
+
+MIT, © Anomaly. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party assets bundled in Rune.

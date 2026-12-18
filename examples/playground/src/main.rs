@@ -9,10 +9,34 @@
 //! the playground at that story, and `-- --snap out.png --playground` renders it headless;
 //! `--variant "Long names"` beside `--playground "Many devices"` picks a variant.
 
+#![forbid(unsafe_code)]
+
+mod ambient_fps_story;
+mod any_handlers;
+mod any_press;
+mod emoji_family_story;
+mod haptics_story;
+mod inline_box_story;
+mod live_tail_story;
+mod mount;
+mod pick;
+mod pointer_lock;
+mod positioned_text_story;
+mod reveal_fps_story;
+mod scroll_anchor_story;
+mod stories;
+mod text_indent_story;
+mod virtual_items_story;
+
 use std::time::Duration;
 
 use rune::tok::{self, Theme, motion, radius, type_};
-use rune::{Align, App, AppSpec, Color, Cx, El, OverlaySpec, Play, Playground, ScreenEdge, Stage, Story, Tx, col, el, row, text};
+mod hover_press;
+mod loops_press;
+mod press_pointer;
+
+use rune::{App, AppSpec, Color, Cx, El, ElementInfo, Playground, Stage, Story, col, el, row, text};
+use stories::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -36,6 +60,7 @@ fn init() -> Prefs {
     Prefs { section: Section::General, launch_at_login: true, sounds: false, sync: true, wifi_only: true, devices: vec!["Studio desk", "Travel laptop"] }
 }
 
+#[allow(clippy::type_complexity)]
 static SCENES: &[(&str, fn(&mut Prefs))] = &[
     ("Sections/General", |s| s.section = Section::General),
     ("Sections/Sync paused", |s| { s.section = Section::Sync; s.sync = false; }),
@@ -123,128 +148,46 @@ fn switch<S: 'static>(t: Theme, accent: Color, key: &str, label: &'static str, o
         .on_press(move |s: &mut S| flip(s))
 }
 
-/// The "Controls/Switches" stories' own state: one switch.
-struct Switch {
-    on: bool,
-    dimmed: bool,
-    label: &'static str,
+fn configured_reveal_fps() -> f32 {
+    let extra = rune::extra_args();
+    for pair in extra.windows(2) {
+        if pair[0] == "--reveal-fps" && let Ok(hz) = pair[1].parse::<f32>() {
+            return hz;
+        }
+    }
+    rune::env::var("RUNE_REVEAL_FPS").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0)
 }
 
-fn switch_story(s: &Switch, cx: &mut Cx<Switch>) -> El {
-    let t = tok::theme(cx.system_dark());
-    let accent = tok::accent(0, cx.system_dark());
-    col().w_full().h_full().center().child(
-        col().w(300.0).child(switch(t, accent, "switch", s.label, s.on, |s: &mut Switch| s.on = !s.on).opacity(if s.dimmed { 0.5 } else { 1.0 })),
-    )
-}
-
-/// The "Controls/Rows" stories: the devices list on its own.
-fn device_rows(devices: &'static [&'static str]) -> impl Fn() -> Prefs {
-    move || Prefs { devices: devices.to_vec(), ..init() }
-}
-
-/// The "Upload" story's own state: a pretend upload ticking along on a timer.
-struct Upload {
-    progress: u32,
-    running: bool,
-    last: f64,
-}
-
-fn upload_init() -> Upload {
-    Upload { progress: 0, running: false, last: 0.0 }
-}
-
-/// One step every 0.1 s while running: `wake_after` asks for the next frame, whose poll steps.
-fn upload_poll(u: &mut Upload, t: f64, tx: &mut Tx) -> bool {
-    if !u.running { return false; }
-    tx.wake_after(Duration::from_millis(100));
-    if t - u.last < 0.1 { return false; }
-    u.last = t;
-    u.progress = (u.progress + 4).min(100);
-    u.running = u.progress < 100;
-    true
-}
-
-fn upload_view(u: &Upload, cx: &mut Cx<Upload>) -> El {
-    let t = tok::theme(cx.system_dark());
-    let accent = tok::accent(0, cx.system_dark());
-    let label = match (u.running, u.progress) {
-        (true, _) => "Pause",
-        (false, 100) => "Again",
-        (false, 0) => "Start",
-        (false, _) => "Resume",
-    };
-    let track = 240.0;
-    col().w_full().h_full().center().gap(12.0)
-        .child(text(format!("Uploading backup · {}%", u.progress)).font(type_::BODY).color(t.text))
-        .child(el().w(track).h(6.0).radius(3.0).fill(t.control_track)
-            .child(el().w(track * u.progress as f32 / 100.0).h(6.0).radius(3.0).fill(accent).motion(motion::SNAPPY)))
-        .child(row().key("upload-toggle").h(28.0).px(14.0).center().radius(radius::SM).fill(t.control_track).hover(t.hover)
-            .child(text(label).font(type_::LABEL).color(t.text))
-            .role("button").label(label)
-            .on_press_tx(|u: &mut Upload, tx: &mut Tx| {
-                if u.progress == 100 { u.progress = 0; }
-                u.running = !u.running;
-                tx.wake_after(Duration::ZERO);
-            }))
-}
-
-/// The toast an app shows over the desktop when a sync finishes, previewed as a story.
-struct Toast {
-    message: &'static str,
-    failed: bool,
-}
-
-fn toast_view(s: &Toast, cx: &mut Cx<Toast>) -> El {
-    let t = tok::theme(cx.system_dark());
-    el().w_full().h_full().center()
-        .child(row().h(36.0).px(16.0).gap(8.0).center_y().radius(18.0).fill(t.card).outline(1.0, 0.0, t.card_border).shadow(4.0, 16.0, t.shadow_soft)
-            .child(el().size(8.0, 8.0).radius(4.0).fill(tok::accent(if s.failed { 3 } else { 4 }, cx.system_dark())))
-            .child(text(s.message).font(type_::BODY).color(t.text)))
-}
-
-static TOAST: OverlaySpec<Toast> = OverlaySpec {
-    name: "Sync toast",
-    size: (320.0, 64.0),
-    edge: ScreenEdge::Top,
-    margin: 12.0,
-    align: Align::Center,
-    inset: 0.0,
-    interactive: false,
-    view: toast_view,
-};
-
-/// The "Many devices" scene's own control in the side column: how many devices it lists.
-fn device_count(s: &Prefs, cx: &mut Cx<Prefs>) -> El {
-    let t = tok::theme(cx.system_dark());
-    let step = |key: &str, label: &'static str, f: fn(&mut Prefs)| {
-        row().key(key.to_owned()).size(24.0, 24.0).center().radius(radius::SM).hover(t.hover).press(t.press)
-            .child(text(label).font(type_::BODY).color(t.text))
-            .role("button").label(label)
-            .on_press(move |s: &mut Prefs| f(s))
-    };
-    row().key("device-count").w_full().h(36.0).pl(12.0).pr(6.0).gap(2.0).center_y().radius(radius::LG).fill(t.card).outline(1.0, 0.0, t.card_border)
-        .child(text("Devices").font(type_::BODY).color(t.text))
-        .child(el().grow(1.0))
-        .child(text(s.devices.len().to_string()).font(type_::BODY).color(t.text_secondary).pr(6.0))
-        .child(step("fewer", "−", |s| { if s.devices.len() > 1 { s.devices.pop(); } }))
-        .child(step("more", "+", |s| s.devices.push("New device")))
-}
-
-/// R on the upload: start over, then pause part way and pick up again, on the logical clock.
-fn upload_replay(u: &mut Upload, play: &mut Play<'_, Upload>) {
-    u.running = true;
-    play.wake_after(Duration::ZERO);
-    play.after(0.6, |u, _| u.running = false);
-    play.after(1.2, |u, play| {
-        u.running = true;
-        play.wake_after(Duration::ZERO);
-    });
+impl ElementInspector {
+    fn capture(&mut self, elements: &[ElementInfo]) {
+        self.total = elements.len();
+        self.bordered = elements.iter().filter(|e| e.border_color.is_some()).count();
+        self.clipped = elements.iter().filter(|e| e.clips).count();
+        self.highlight = true;
+        self.rows = INSPECT_KEYS.iter().filter_map(|&key| {
+            let e = elements.iter().find(|e| e.key.as_deref() == Some(key))?;
+            let mut parts = Vec::new();
+            if let Some(b) = e.border_color { parts.push(format!("border {}", b.hex())); }
+            if let Some(d) = &e.description { parts.push(format!("desc '{d}'")); }
+            if let Some([w, h]) = e.text_size {
+                parts.push(format!("text {w:.0}×{h:.0}{}", if e.text_cut { " (cut)" } else { "" }));
+            }
+            if e.inset != [0.0; 4] { parts.push(format!("inset {:?}", e.inset.map(|v| v.round() as i32))); }
+            if e.clips { parts.push(format!("clips axes={:?}", e.scroll_axes)); }
+            Some(InspectedRow {
+                key: key.to_owned(),
+                fill: e.fill,
+                border: e.border_color,
+                detail: if parts.is_empty() { format!("fill {}", e.fill.hex()) } else { parts.join(" · ") },
+            })
+        }).collect();
+    }
 }
 
 fn main() {
     let spec = AppSpec { scenes: SCENES, ..AppSpec::new("Preferences", (640.0, 420.0), init, view) };
     App::new(spec)
+        .reveal_fps(configured_reveal_fps())
         .playground(
             Playground::<Prefs>::new()
                 .page("Lists/Live devices", devices_page)
@@ -257,6 +200,19 @@ fn main() {
                     s.devices = vec!["Studio desk in the back office", "Travel laptop (borrowed for the conference)", "Kitchen tablet"];
                 })
                 .story(Story::new("Lists/Every device", every_device, devices).stage(Stage::Scroll))
+                .story(scroll_anchor_story::anchor_story())
+                .story(virtual_items_story::story())
+                .story(live_tail_story::story())
+                .story(
+                    Story::new("Layout/Display scale", scale_readout_init, scale_readout_view)
+                        .trigger('z', "Cycle zoom", |s, _| {
+                            let i = ZOOM_STEPS.iter().position(|z| (s.zoom - z).abs() < 1e-3).unwrap_or(0);
+                            s.zoom = ZOOM_STEPS[(i + 1) % ZOOM_STEPS.len()];
+                        })
+                        .variant("100% zoom", |_| {})
+                        .variant("150% zoom", |s| s.zoom = 1.5)
+                        .variant("200% zoom", |s| s.zoom = 2.0),
+                )
                 .story(Story::new("Windows/Preferences", init, view).stage(Stage::Fill))
                 .story(
                     Story::new("Progress/Upload", upload_init, upload_view)
@@ -267,11 +223,45 @@ fn main() {
                         .variant("Half done", |u| u.progress = 48),
                 )
                 .story(
-                    Story::overlay("Toasts/Sync toast", &TOAST, || Toast { message: "Synced 3 devices", failed: false })
+                    Story::overlay("Toasts/Sync toast", &toast(), || Toast { message: "Synced 3 devices", failed: false })
                         .trigger('e', "Fail", |s, _| { s.message = "Sync failed, retrying"; s.failed = true; })
                         .variant("Synced", |_| {})
                         .variant("Failed", |s| { s.message = "Sync failed, retrying"; s.failed = true; }),
                 )
+                .story(
+                    Story::new("Controls/Buttons/Hover & press", hover_press::HoverPressDemo::default, hover_press::view)
+                        .trigger('p', "Toggle popup cover", |s, _| s.popup_open = !s.popup_open)
+                        .trigger('t', "Toggle hover_passes_below", |s, _| s.pass_through = !s.pass_through)
+                        .variant("Closed", |_| {})
+                        .variant("Popup blocking", |s| { s.popup_open = true; s.pass_through = false; })
+                        .variant("Pass-through cover", |s| { s.popup_open = true; s.pass_through = true; }),
+                )
+                .story(
+                    Story::new("Controls/Popups/Passive press observer", any_press::AnyPressDemo::default, any_press::view)
+                        .trigger('o', "Toggle popup", |s, _| s.popup_open = !s.popup_open)
+                        .variant("Open", |_| {})
+                        .variant("Closed", |s| s.popup_open = false),
+                )
+                .story(
+                    Story::new("Controls/Pointer/Pointer lock", pointer_lock::PointerLockDemo::default, pointer_lock::view)
+                        .trigger('e', "Toggle pointer lock", |s, _| s.enabled = !s.enabled)
+                        .variant("Enabled", |_| {})
+                        .variant("Disabled", |s| s.enabled = false),
+                )
+                .story(
+                    Story::new("Controls/Buttons/Press cursor & bounds", press_pointer::PressPointerDemo::default, press_pointer::view)
+                        .trigger('c', "Toggle press_cursor", |s, _| s.pointer_default = !s.pointer_default)
+                        .variant("Pointer cursor on", |_| {})
+                        .variant("Default cursor (off)", |s| s.pointer_default = false),
+                )
+                .story(
+                    Story::new("Controls/Motion/Loops & press offset", loops_press::LoopsPressDemo::default, loops_press::view)
+                        .trigger('r', "Replay 2× shimmer", |s, _| s.shimmer_gen = s.shimmer_gen.wrapping_add(1))
+                        .trigger('p', "Toggle repeating pulse", |s, _| s.pulsing = !s.pulsing)
+                        .variant("Active", |_| {})
+                        .variant("Pulse paused", |s| s.pulsing = false),
+                )
+                .story(ambient_fps_story::story())
                 .story(
                     Story::new("Controls/Switches/Toggle", || Switch { on: true, dimmed: false, label: "Sync across devices" }, switch_story)
                         .trigger('t', "Flip", |s, _| s.on = !s.on)
@@ -280,12 +270,221 @@ fn main() {
                         .variant("Dimmed", |s| s.dimmed = true),
                 )
                 .story(Story::new("Controls/Switches/Long label", || Switch { on: false, dimmed: false, label: "Only sync over Wi-Fi when on battery" }, switch_story))
+                .story(
+                    Story::new("Controls/Focus card", FocusCard::default, focus_card_view)
+                        .variant("Resting", |_| {})
+                        .variant("Card focused", |s| { s.card_a_focused = true; s.group_within = true; s.focus_visible = true; }),
+                )
+                .story(
+                    Story::new("Controls/State-independent handlers", any_handlers::AnyHandlersDemo::default, any_handlers::view)
+                        .trigger('w', "Toggle strip width", |s, _| s.wide = !s.wide)
+                        .trigger('s', "Toggle offscreen spacer", |s, _| s.top_spacer = !s.top_spacer)
+                        .variant("Visible & compact", |_| {})
+                        .variant("Wide strip", |s| s.wide = true)
+                        .variant("Offscreen", |s| s.top_spacer = true),
+                )
                 .story(Story::new("Controls/Rows/Two devices", device_rows(&["Studio desk", "Travel laptop"]), devices))
                 .story(Story::new("Controls/Rows/One device", device_rows(&["Studio desk"]), devices))
                 .story(Story::new("Controls/Rows/Long names", device_rows(&["Studio desk in the back office", "Travel laptop (borrowed for the conference)"]), devices))
+                .story(
+                    Story::new("Layout/Fit & fractions", layout_demo_init, layout_demo_view)
+                        .trigger('a', "Cycle alignment", |s, _| s.align = (s.align + 1) % 4)
+                        .trigger('s', "Cycle split", |s, _| {
+                            s.split = if s.split < 0.3 { 0.4 } else if s.split < 0.55 { 0.65 } else { 0.25 };
+                        })
+                        .variant("40 / 60 · stretch", |_| {})
+                        .variant("25 / 75 · centred col", |s| { s.align = 1; s.split = 0.25; })
+                        .variant("65 / 35 · row center_y", |s| { s.align = 3; s.split = 0.65; }),
+                )
+                .story(haptics_story::story())
+                .story(text_indent_story::story())
+                .story(positioned_text_story::story())
+                .story(inline_box_story::story())
+                .story(emoji_family_story::story())
+                .story(reveal_fps_story::story())
+                .story(
+                    Story::new("Text/Runtime font", RuntimeFont::default, runtime_font_view)
+                        .trigger('l', "Register font bytes", |s, play| {
+                            s.families = rune::text::add_font(RUNTIME_FONT);
+                            s.active = !s.families.is_empty();
+                            play.wake_after(Duration::ZERO);
+                        })
+                        .trigger('r', "Use Inter", |s, _| s.active = false)
+                        .variant("Before load", |_| {})
+                        .variant("Loaded", |s| {
+                            s.families = rune::text::add_font(RUNTIME_FONT);
+                            s.active = !s.families.is_empty();
+                        }),
+                )
+                .story(
+                    Story::new("Layout/Element inspector", ElementInspector::default, inspector_view)
+                        .poll(inspector_poll)
+                        .trigger('i', "Inspect frame", |s, play| {
+                            s.pending_inspect = true;
+                            play.wake_after(Duration::ZERO);
+                        })
+                        .variant("Idle", |_| {})
+                        .variant("Inspected", |s| s.pending_inspect = true),
+                )
+                .story(
+                    Story::new("Lifecycle/On mount", mount::MountDemo::default, mount::view)
+                        .trigger('t', "Toggle tooltip", |s, _| {
+                            s.show_tip = !s.show_tip;
+                            if !s.show_tip {
+                                s.status.clear();
+                            }
+                        })
+                        .trigger('r', "Rebuild view", |s, _| s.rebuilds += 1)
+                        .variant("Hidden", |_| {})
+                        .variant("Shown", |s| *s = mount::MountDemo::shown()),
+                )
+                .story(
+                    Story::new("Layout/Pointer pick", pick::PointerPick::default, pick::view)
+                        .poll(pick::poll)
+                        .trigger('m', "Cycle pick mode", |s, _| s.mode = s.mode.next())
+                        .variant("Interactive (row)", |s| *s = pick::PointerPick::with_probe(pick::PickMode::Interactive, "pick-row-1"))
+                        .variant("All (passive layer)", |s| *s = pick::PointerPick::with_probe(pick::PickMode::All, "pick-row-1"))
+                        .variant("Drop target", |s| *s = pick::PointerPick::with_probe(pick::PickMode::DropTargets, "pick-drop-zone"))
+                        .variant("Tilted (local coords)", |s| *s = pick::PointerPick::with_probe(pick::PickMode::Interactive, "pick-rotated")),
+                )
                 .group_order(&["Controls"])
                 .start_folded(true)
                 .sizes(&[("Compact", (420.0, 300.0)), ("Wide", (900.0, 560.0))]),
         )
+        .ambient_fps(configured_ambient_fps())
         .run();
+}
+
+fn configured_ambient_fps() -> f32 {
+    let extra = rune::extra_args();
+    for pair in extra.windows(2) {
+        if pair[0] == "--ambient-fps" && let Ok(hz) = pair[1].parse::<f32>() {
+            return hz;
+        }
+    }
+    rune::env::var("RUNE_AMBIENT_FPS").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn runtime_font_story_registers_font_bytes_and_updates_sample_width() {
+        let mut rt = Runtime::new(RuntimeFont::default(), runtime_font_view, (520.0, 300.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let width_of = |rt: &Runtime<RuntimeFont>, key: &str| {
+            rt.elements().iter().find(|e| e.key.as_deref() == Some(key)).unwrap().target[2]
+        };
+        let before_w = width_of(&rt, "sample-text");
+        assert!(rt.state.families.is_empty());
+
+        let tree = rt.accessibility_json();
+        let tree_text = tree.to_string();
+        assert!(tree_text.contains("Register font bytes"), "button has accessible label");
+
+        let (x, y) = rt.find("register-font").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.families, vec!["IBM Plex Mono"]);
+        assert!(rt.state.active);
+        let after_w = width_of(&rt, "sample-text");
+        assert!((after_w - before_w).abs() > 5.0, "sample text width updated: {before_w} -> {after_w}");
+    }
+
+    #[test]
+    fn element_inspector_story_reads_presented_elements_via_tx() {
+        let mut rt = Runtime::new(ElementInspector::default(), inspector_view, (560.0, 320.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.state.rows.is_empty());
+        assert_eq!(rt.presented_focus_key(), None);
+
+        let (x, y) = rt.find("inspect-btn").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+
+        assert_eq!(rt.presented_focus_key(), Some("inspect-btn"));
+        assert!(rt.state.highlight);
+        assert!(rt.state.bordered >= 1, "bordered card should be counted");
+        assert!(rt.state.clipped >= 1, "scroll box should be counted");
+        assert_eq!(rt.state.rows.len(), INSPECT_KEYS.len());
+        let card = rt.state.rows.iter().find(|r| r.key == "sample-card").unwrap();
+        assert!(card.border.is_some());
+        let pill = rt.state.rows.iter().find(|r| r.key == "sample-pill").unwrap();
+        assert!(pill.detail.contains("Deploys the active build"));
+        let trunc = rt.state.rows.iter().find(|r| r.key == "sample-trunc").unwrap();
+        assert!(trunc.detail.contains("(cut)"));
+    }
+
+    #[test]
+    fn focus_card_story_tracks_focus_change_within_and_modality() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let mut rt = Runtime::new(FocusCard::default(), focus_card_view, (460.0, 260.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(!rt.state.card_a_focused && !rt.state.group_within && rt.state.transitions == 0);
+
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("Primary card") && tree.contains("Secondary card"));
+
+        // Tab focuses card-a with keyboard focus-visible modality.
+        rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.card_a_focused && rt.state.group_within && rt.state.focus_visible && rt.state.last_within_group);
+
+        // Clicking card-b moves focus with pointer modality (focus_visible == false) while group_within stays true.
+        let (bx, by) = rt.find("card-b").unwrap();
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.card_a_focused && rt.state.card_b_focused && rt.state.group_within && !rt.state.focus_visible);
+
+        // Clicking Blur drops focus and clears group_within.
+        let (rx, ry) = rt.find("blur-btn").unwrap();
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.card_b_focused && !rt.state.group_within);
+    }
+
+    #[test]
+    fn mount_story_reflects_on_mount_and_chained_badge_in_same_frame() {
+        let mut rt = Runtime::new(mount::MountDemo::default(), mount::view, (460.0, 260.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert_eq!((rt.state.mounts, rt.state.child_mounts), (0, 0));
+
+        // Clicking Show tooltip mounts the panel and chained badge in the very same frame.
+        let (tx, ty) = rt.find("toggle-tip").unwrap();
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+        assert_eq!((rt.state.mounts, rt.state.child_mounts), (1, 1));
+        let status = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("mount-tip-status")).and_then(|e| e.text);
+        assert_eq!(status.as_deref(), Some("Mounted (#1) in same frame"));
+        let badge = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("mount-chain-text")).and_then(|e| e.text);
+        assert_eq!(badge.as_deref(), Some("chain #1"));
+        assert!(rt.accessibility_json().to_string().contains("Mounted (#1) in same frame"));
+
+        // Rebuilding the view does not re-fire on_mount.
+        let (rx, ry) = rt.find("rebuild-tip").unwrap();
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(1.0 / 60.0);
+        assert_eq!((rt.state.rebuilds, rt.state.mounts, rt.state.child_mounts), (1, 1, 1));
+
+        // Hiding and showing again re-fires both (even while the exit transition is still running).
+        let (tx, ty) = rt.find("toggle-tip").unwrap();
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+        let (tx, ty) = rt.find("toggle-tip").unwrap();
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+        assert_eq!((rt.state.mounts, rt.state.child_mounts), (2, 2));
+    }
 }

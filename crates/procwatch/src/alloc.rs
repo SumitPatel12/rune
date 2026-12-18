@@ -1,10 +1,11 @@
 //! A counting global allocator: live and peak heap bytes, the largest single request, and the
 //! bytes held in big blocks, plus net bytes per thread tag. A few relaxed atomics per call.
 //!
-//! ```ignore
+//! ```
 //! #[cfg(debug_assertions)]
 //! #[global_allocator]
 //! static ALLOC: procwatch::alloc::Counting = procwatch::alloc::Counting::system();
+//! # fn main() {}
 //! ```
 //!
 //! Tags attribute heap to threads: `procwatch::alloc::tag_thread("audio")` at a thread's start
@@ -14,6 +15,9 @@
 //! [`thread_allocations`] counts this thread's allocations, so a test can assert a hot path
 //! allocates nothing while other tests run in parallel. [`thread_allocated_bytes`] counts the
 //! bytes they asked for, for a per-frame allocation figure.
+
+#[cfg(feature = "alloc-sites")]
+pub mod sites;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -38,12 +42,64 @@ thread_local! {
     static TAG: Cell<u8> = const { Cell::new(0) };
     static THREAD_ALLOCS: Cell<u64> = const { Cell::new(0) };
     static THREAD_BYTES: Cell<u64> = const { Cell::new(0) };
+    static THREAD_DEALLOC_BYTES: Cell<u64> = const { Cell::new(0) };
 }
 
 fn counted(size: usize) {
     ALLOCS.fetch_add(1, Relaxed);
-    let _ = THREAD_ALLOCS.try_with(|c| c.set(c.get() + 1));
-    let _ = THREAD_BYTES.try_with(|c| c.set(c.get().wrapping_add(size as u64)));
+    THREAD_ALLOCS.try_with(|c| c.set(c.get().wrapping_add(1))).ok();
+    THREAD_BYTES.try_with(|c| c.set(c.get().wrapping_add(size as u64))).ok();
+}
+
+fn counted_dealloc(size: usize) {
+    THREAD_DEALLOC_BYTES.try_with(|c| c.set(c.get().wrapping_add(size as u64))).ok();
+}
+
+/// Allocation requests, gross allocated bytes, and freed bytes observed on one thread.
+///
+/// Counts every successful `alloc`, `alloc_zeroed`, and `realloc` (a `realloc` counts as one
+/// request for its full new size in `bytes` and its previous size in `dealloc_bytes`), plus
+/// every `dealloc` in `dealloc_bytes`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThreadTraffic {
+    pub requests: u64,
+    pub bytes: u64,
+    pub dealloc_bytes: u64,
+}
+
+impl ThreadTraffic {
+    /// Gross allocated bytes (`self.bytes`).
+    #[inline]
+    pub const fn alloc_bytes(self) -> u64 {
+        self.bytes
+    }
+
+    /// Signed net retained bytes on this thread (`bytes - dealloc_bytes`), clamped to `i64`.
+    #[inline]
+    pub fn net_bytes(self) -> i64 {
+        (i128::from(self.bytes) - i128::from(self.dealloc_bytes))
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    }
+
+    /// Wrapping delta between two monotonic snapshots taken on the same thread (`self - start`).
+    #[inline]
+    pub const fn delta_since(self, start: Self) -> Self {
+        Self {
+            requests: self.requests.wrapping_sub(start.requests),
+            bytes: self.bytes.wrapping_sub(start.bytes),
+            dealloc_bytes: self.dealloc_bytes.wrapping_sub(start.dealloc_bytes),
+        }
+    }
+
+    /// Saturating sum of two traffic deltas.
+    #[inline]
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self {
+            requests: self.requests.saturating_add(other.requests),
+            bytes: self.bytes.saturating_add(other.bytes),
+            dealloc_bytes: self.dealloc_bytes.saturating_add(other.dealloc_bytes),
+        }
+    }
 }
 
 /// Allocations (and reallocations) made on this thread so far; 0 unless [`Counting`] is the
@@ -60,6 +116,39 @@ pub fn thread_allocated_bytes() -> Option<u64> {
         return None;
     }
     THREAD_BYTES.try_with(Cell::get).ok()
+}
+
+/// Bytes this thread has freed so far: every `dealloc` and the previous size of every successful
+/// `realloc`. `None` until [`Counting`] has served a request or if thread-local storage is
+/// unavailable. Never allocates.
+pub fn thread_dealloc_bytes() -> Option<u64> {
+    if INSTALLED.load(Relaxed) == 0 {
+        return None;
+    }
+    THREAD_DEALLOC_BYTES.try_with(Cell::get).ok()
+}
+
+/// Non-resetting allocation traffic on this thread so far.
+///
+/// Returns `None` until [`Counting`] has served a request or if thread-local storage is
+/// unavailable. Never allocates.
+pub fn thread_traffic() -> Option<ThreadTraffic> {
+    if INSTALLED.load(Relaxed) == 0 {
+        return None;
+    }
+    let requests = THREAD_ALLOCS.try_with(Cell::get).ok()?;
+    let bytes = THREAD_BYTES.try_with(Cell::get).ok()?;
+    let dealloc_bytes = THREAD_DEALLOC_BYTES.try_with(Cell::get).ok()?;
+    Some(ThreadTraffic { requests, bytes, dealloc_bytes })
+}
+
+/// Live heap bytes currently counted by [`Counting`] across the process, or `None` until
+/// [`Counting`] has served a request. Unlike [`heap`], never allocates or enumerates tags.
+pub fn live_bytes() -> Option<i64> {
+    if INSTALLED.load(Relaxed) == 0 {
+        return None;
+    }
+    Some(LIVE.load(Relaxed))
 }
 
 pub struct Counting<A = System> {
@@ -80,8 +169,14 @@ impl<A> Counting<A> {
 
 fn grew(size: usize) {
     let live = LIVE.fetch_add(size as i64, Relaxed) + size as i64;
-    PEAK.fetch_max(live, Relaxed);
-    LARGEST.fetch_max(size, Relaxed);
+    // A plain read first: the peak and the largest rarely move, and `fetch_max` is a locked
+    // compare-and-swap loop on every call.
+    if live > PEAK.load(Relaxed) {
+        PEAK.fetch_max(live, Relaxed);
+    }
+    if size > LARGEST.load(Relaxed) {
+        LARGEST.fetch_max(size, Relaxed);
+    }
     if size >= BIG {
         BIG_LIVE.fetch_add(size as i64, Relaxed);
         BIG_BLOCKS.fetch_add(1, Relaxed);
@@ -89,6 +184,14 @@ fn grew(size: usize) {
     // `try_with`: a thread's last frees run after its locals are gone.
     let tag = TAG.try_with(Cell::get).unwrap_or(0) as usize;
     TAG_NET[tag].fetch_add(size as i64, Relaxed);
+}
+
+/// Notes that [`Counting`] serves requests; after the first, a read that keeps the flag's cache
+/// line shared rather than a store to it on every call.
+fn installed() {
+    if INSTALLED.load(Relaxed) == 0 {
+        INSTALLED.store(1, Relaxed);
+    }
 }
 
 fn shrank(size: usize) {
@@ -102,44 +205,62 @@ fn shrank(size: usize) {
 }
 
 // SAFETY: every call goes straight to `inner`; the counters never touch the heap.
+#[allow(unsafe_code)]
 unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        INSTALLED.store(1, Relaxed);
+        installed();
+        // SAFETY: forwards the caller's `GlobalAlloc::alloc` contract and valid `layout` to `inner`.
         let p = unsafe { self.inner.alloc(layout) };
         if !p.is_null() {
             counted(layout.size());
             grew(layout.size());
+            #[cfg(feature = "alloc-sites")]
+            sites::allocated(p, layout.size());
         }
         p
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        INSTALLED.store(1, Relaxed);
+        installed();
+        // SAFETY: forwards the caller's `GlobalAlloc::alloc_zeroed` contract and valid `layout` to `inner`.
         let p = unsafe { self.inner.alloc_zeroed(layout) };
         if !p.is_null() {
             counted(layout.size());
             grew(layout.size());
+            #[cfg(feature = "alloc-sites")]
+            sites::allocated(p, layout.size());
         }
         p
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        #[cfg(feature = "alloc-sites")]
+        sites::freed(ptr);
+        // SAFETY: caller guarantees `ptr` was allocated by `inner` with `layout` and is no longer used.
         unsafe { self.inner.dealloc(ptr, layout) };
+        counted_dealloc(layout.size());
         shrank(layout.size());
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        #[cfg(feature = "alloc-sites")]
+        sites::freed(ptr);
+        // SAFETY: caller guarantees `ptr` was allocated by `inner` with `layout` and `new_size` meets `GlobalAlloc::realloc`.
         let p = unsafe { self.inner.realloc(ptr, layout, new_size) };
         if !p.is_null() {
             counted(new_size);
+            counted_dealloc(layout.size());
             shrank(layout.size());
             grew(new_size);
+            #[cfg(feature = "alloc-sites")]
+            sites::allocated(p, new_size);
         }
         p
     }
 }
 
 /// Counts this thread's heap under `name` from now on (net bytes: allocated minus freed here).
+#[allow(unsafe_code)]
 pub fn tag_thread(name: &'static str) {
     let index = (1..TAGS)
         .find(|&i| {
@@ -154,6 +275,7 @@ pub fn tag_thread(name: &'static str) {
                 Err(other) => {
                     // SAFETY: `fresh` was never shared.
                     drop(unsafe { Box::from_raw(fresh) });
+                    // SAFETY: `other` was loaded with Acquire from `TAG_NAMES[i]`, which only stores leaked `&'static str` boxes.
                     unsafe { *other == name }
                 }
             }
@@ -176,12 +298,14 @@ pub struct Heap {
 }
 
 /// The counters, or `None` when [`Counting`] isn't the global allocator.
+#[allow(unsafe_code)]
 pub fn heap() -> Option<Heap> {
     if INSTALLED.load(Relaxed) == 0 {
         return None;
     }
-    let mut tags: Vec<(&'static str, i64)> = (0..TAGS)
-        .filter_map(|i| {
+    let mut tags: Vec<(&'static str, i64)> = Vec::with_capacity(TAGS);
+    tags.extend(
+        (0..TAGS).filter_map(|i| {
             let name = match i {
                 0 => "untagged",
                 _ => {
@@ -194,9 +318,9 @@ pub fn heap() -> Option<Heap> {
                 }
             };
             Some((name, TAG_NET[i].load(Relaxed)))
-        })
-        .collect();
-    tags.sort_by_key(|(_, bytes)| -bytes);
+        }),
+    );
+    tags.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     Some(Heap {
         live: LIVE.load(Relaxed),
         peak: PEAK.load(Relaxed),

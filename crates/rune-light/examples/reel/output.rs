@@ -1,5 +1,7 @@
 //! Output: PNGs, the ffmpeg pipes, the render loop and the bench.
 
+use std::fmt::Write as _;
+
 use super::*;
 
 pub(super) fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) {
@@ -55,7 +57,7 @@ pub(super) fn render(reel: &Reel, ctx: &mut Ctx, out: &Path, from: f32, to: f32)
     let poster_t = T_END + 1.8;
     let sheet_t = [T_TILT + 2.2, T_INPUTS + 1.0, T_CASCADES + 2.2, T_MERGE + 1.4, T_FLUENCE + 0.7, T_UNTILT + 0.9];
     let mut sheet: Vec<Vec<u8>> = Vec::new();
-    let t0 = std::time::Instant::now();
+    let t0 = rune::time::now();
     for f in n0..n1 {
         let t = f as f32 / FPS as f32;
         let (view, _) = reel.frame(ctx, t, false);
@@ -72,7 +74,7 @@ pub(super) fn render(reel: &Reel, ctx: &mut Ctx, out: &Path, from: f32, to: f32)
         }
         if f % 60 == 0 {
             let line = format!("frame {f}/{n1} ({:.1}s)\n", t0.elapsed().as_secs_f32());
-            let _ = std::fs::OpenOptions::new().create(true).append(true).open(out.join("progress.log")).and_then(|mut fh| fh.write_all(line.as_bytes()));
+            std::fs::OpenOptions::new().create(true).append(true).open(out.join("progress.log")).and_then(|mut fh| fh.write_all(line.as_bytes())).ok();
         }
     }
     drop(h264.stdin.take());
@@ -103,7 +105,7 @@ pub(super) fn render(reel: &Reel, ctx: &mut Ctx, out: &Path, from: f32, to: f32)
 }
 
 fn median(v: &mut [f64]) -> f64 {
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
     v[v.len() / 2]
 }
 
@@ -112,15 +114,16 @@ pub(super) fn bench(reel: &Reel, ctx: &mut Ctx, out: &Path, gpu: &str) {
         eprintln!("no TIMESTAMP_QUERY on this adapter");
         return;
     }
-    let mut runs: Vec<(Timings, f64)> = Vec::new();
+    ctx.light.set_timing(true);
+    let mut runs: Vec<(Timings, f64)> = Vec::with_capacity(120);
     for f in 0..150 {
         // The hero at its fullest: every emitter on, progress flooding.
         let t = 5.0 + (f % 60) as f32 / 60.0;
         let (_, b) = reel.frame(ctx, t, true);
-        if f >= 30 {
-            if let Some(tm) = b.timings {
-                runs.push((tm, b.glass_ms));
-            }
+        if f >= 30
+            && let Some(tm) = b.timings
+        {
+            runs.push((tm, b.glass_ms));
         }
     }
     // Whole frame, wall clock of back-to-back light + glass passes (GPU-bound), no readback.
@@ -138,12 +141,12 @@ pub(super) fn bench(reel: &Reel, ctx: &mut Ctx, out: &Path, gpu: &str) {
             ctx.queue.submit([enc.finish()]);
         };
         one(ctx);
-        ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let t0 = std::time::Instant::now();
+        ctx.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
+        let t0 = rune::time::now();
         for _ in 0..120 {
             one(ctx);
         }
-        ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        ctx.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
         t0.elapsed().as_secs_f64() * 1000.0 / 120.0
     };
     let col = |f: &dyn Fn(&(Timings, f64)) -> f64| median(&mut runs.iter().map(f).collect::<Vec<_>>());
@@ -153,11 +156,12 @@ pub(super) fn bench(reel: &Reel, ctx: &mut Ctx, out: &Path, gpu: &str) {
     let fluence = col(&|r| r.0.fluence);
     let glass = col(&|r| r.1);
     let cs: Vec<f64> = (0..CASCADES as usize).map(|n| col(&|r| r.0.cascades[n])).collect();
-    let mut s = format!("{{\n  \"gpu\": \"{gpu}\",\n  \"resolution\": \"{W}x{H}\",\n  \"field\": {field:.4},\n  \"gi\": {gi:.4},\n  \"gi_scene\": {scene:.4},\n");
+    let mut s = String::with_capacity(256);
+    writeln!(s, "{{\n  \"gpu\": \"{gpu}\",\n  \"resolution\": \"{W}x{H}\",\n  \"field\": {field:.4},\n  \"gi\": {gi:.4},\n  \"gi_scene\": {scene:.4},").ok();
     for (n, c) in cs.iter().enumerate() {
-        s += &format!("  \"c{n}\": {c:.4},\n");
+        writeln!(s, "  \"c{n}\": {c:.4},").ok();
     }
-    s += &format!("  \"fluence\": {fluence:.4},\n  \"glass\": {glass:.4},\n  \"frame\": {wall:.4}\n}}\n");
+    writeln!(s, "  \"fluence\": {fluence:.4},\n  \"glass\": {glass:.4},\n  \"frame\": {wall:.4}\n}}").ok();
     print!("{s}");
     std::fs::write(out.join("bench.json"), s).unwrap();
 }

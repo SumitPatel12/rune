@@ -10,6 +10,9 @@
                 "focus",
                 "collapse"
               ],
+              "controls": [
+                "content"
+              ],
               "key": "trigger",
               "name": "General",
               "role": "button",
@@ -75,6 +78,12 @@
       ],
       "key": "details",
       "role": "group"
+    },
+    {
+      "role": "status",
+      "states": [
+        "live-polite"
+      ]
     }
   ],
   "role": "window"

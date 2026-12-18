@@ -1,0 +1,126 @@
+name: ios
+
+# Check core crates for iOS device (aarch64-apple-ios), build the iOS Simulator XCFramework and
+# standalone .app/.ipa for examples/ios-hello via scripts/ios-lib and scripts/ios-app, and verify
+# the ios/RuneView Swift package on macOS. Runs on iOS-touching PRs and on a SHA-gated 2-hourly
+# schedule against dev.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "ios/**"
+      - "examples/ios-hello/**"
+      - "scripts/ios-*"
+      - "crates/rune/src/platform/ios.rs"
+      - "crates/rune/src/platform/ios/**"
+      - "crates/rune-host/src/platform/target_hooks/**"
+      - "crates/rune-host/Cargo.toml"
+      - "crates/rune-shell/Cargo.toml"
+      - "crates/rune-shell/src/lib.rs"
+      - "crates/rune-shell/src/clipboard*"
+      - "crates/rune-shell/src/clipboard/**"
+      - "crates/rune-shell/src/credentials*"
+      - "crates/rune-shell/src/credentials/**"
+      - "crates/rune-shell/src/file_dialog*"
+      - "crates/rune-shell/src/file_dialog/**"
+      - "crates/rune-shell/src/native_menu/**"
+      - "crates/rune-shell/src/native_view/**"
+      - "crates/rune-shell/src/open_url*"
+      - "crates/rune-shell/src/open_url/**"
+      - "crates/rune-shell/src/popup_menu/**"
+      - "crates/rune-shell/src/share*"
+      - "crates/rune-shell/src/share/**"
+      - "crates/rune-shell/src/shortcuts/**"
+      - "crates/rune-shell/src/desktop_shell_stubs/**"
+      - "crates/rune-devtools/Cargo.toml"
+      - "crates/rune-devtools/src/lib.rs"
+      - "crates/rune-devtools/src/tooling*"
+      - "crates/rune-devtools/src/tooling/**"
+      - "crates/rune-devtools/src/hot.rs"
+      - ".github/workflows/ios.yml"
+  schedule:
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+  IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          # pull_request and workflow_dispatch intentionally bypass SHA dedup so manual re-runs always execute.
+          if [ "$EVENT" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Only skip when a previous run on dev succeeded at this SHA; failed runs retry on the next 2-hourly tick.
+          last=$(gh api "repos/$REPO/actions/workflows/ios.yml/runs?branch=dev&per_page=50" \
+            --jq "[.workflow_runs[] | select(.id != $RUN_ID and .conclusion == \"success\")][0].head_sha // empty" || true)
+          if [ "$last" = "$SHA" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "dev is still at ${SHA:0:9}, which the last iOS run already checked." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  ios:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-ios-sim aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ios-arm64
+          cache-on-failure: true
+      - name: Check iOS shell scripts
+        run: |
+          bash -n scripts/ios-lib
+          bash -n scripts/ios-app
+      - name: Check iOS device target (aarch64-apple-ios)
+        run: >-
+          cargo check --target aarch64-apple-ios
+          -p rune -p rune-core -p rune-paint -p rune-present -p rune-render-core -p rune-render-fx -p rune-gpu -p rune-image -p rune-speech -p rune-text -p rune-transfer -p ios-hello
+          --features rune/speech
+      - name: Test ios/RuneView Swift package (host unit tests)
+        working-directory: ios/RuneView
+        run: |
+          swift package dump-package >/dev/null
+          swift test
+      - name: Build RuneView.xcframework for iOS Simulator (scripts/ios-lib)
+        run: bash scripts/ios-lib --target sim --debug --out ios/RuneView
+      - name: Build ios/RuneView Swift package for iOS Simulator
+        working-directory: ios/RuneView
+        run: |
+          swift package dump-package >/dev/null
+          xcodebuild build \
+            -scheme RuneView \
+            -destination "generic/platform=iOS Simulator" \
+            CODE_SIGNING_ALLOWED=NO
+      - name: Bundle ios-hello.app and .ipa for iOS Simulator (scripts/ios-app)
+        run: bash scripts/ios-app --target sim --debug --ipa

@@ -1,0 +1,145 @@
+name: android
+
+# Cross-check core crates (rune and rune-kit) and package examples/android-hello for Android.
+# Runs on Android-touching PRs and on a SHA-gated 2-hourly schedule against dev.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "examples/android-*/**"
+      - "scripts/android-*"
+      - "scripts/check_android_so*"
+      - "crates/rune/src/platform/android.rs"
+      - "crates/rune/src/platform/android/**"
+      - "crates/rune-host/src/platform/target_hooks/**"
+      - "crates/rune-host/Cargo.toml"
+      - "crates/rune-shell/Cargo.toml"
+      - "crates/rune-shell/src/lib.rs"
+      - "crates/rune-shell/src/clipboard*"
+      - "crates/rune-shell/src/clipboard/**"
+      - "crates/rune-shell/src/credentials*"
+      - "crates/rune-shell/src/credentials/**"
+      - "crates/rune-shell/src/file_dialog*"
+      - "crates/rune-shell/src/file_dialog/**"
+      - "crates/rune-shell/src/native_menu/**"
+      - "crates/rune-shell/src/native_view/**"
+      - "crates/rune-shell/src/open_url*"
+      - "crates/rune-shell/src/open_url/**"
+      - "crates/rune-shell/src/popup_menu/**"
+      - "crates/rune-shell/src/share*"
+      - "crates/rune-shell/src/share/**"
+      - "crates/rune-shell/src/shortcuts/**"
+      - "crates/rune-shell/src/desktop_shell_stubs/**"
+      - "crates/rune-devtools/Cargo.toml"
+      - "crates/rune-devtools/src/lib.rs"
+      - "crates/rune-devtools/src/tooling*"
+      - "crates/rune-devtools/src/tooling/**"
+      - "crates/rune-devtools/src/hot.rs"
+      - ".github/workflows/android.yml"
+  schedule:
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          # pull_request and workflow_dispatch intentionally bypass SHA dedup so manual re-runs always execute.
+          if [ "$EVENT" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Only skip when a previous run on dev succeeded at this SHA; failed runs retry on the next 2-hourly tick.
+          last=$(gh api "repos/$REPO/actions/workflows/android.yml/runs?branch=dev&per_page=50" \
+            --jq "[.workflow_runs[] | select(.id != $RUN_ID and .conclusion == \"success\")][0].head_sha // empty" || true)
+          if [ "$last" = "$SHA" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "dev is still at ${SHA:0:9}, which the last Android run already checked." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  check:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-linux-android
+          - x86_64-linux-android
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-${{ matrix.target }}
+          cache-on-failure: true
+      - name: Configure Android NDK toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk_bin="${ANDROID_NDK_LATEST_HOME:?ANDROID_NDK_LATEST_HOME is not set}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cc_path=$(ls -1 "${ndk_bin}/${{ matrix.target }}"*-clang | sort -V | tail -n 1)
+          if [ -z "${cc_path}" ] || [ ! -x "${cc_path}" ]; then
+            echo "Android NDK clang not found for ${{ matrix.target }} in ${ndk_bin}" >&2
+            exit 1
+          fi
+          ar_path="${ndk_bin}/llvm-ar"
+          target_env="${{ matrix.target }}"
+          target_env="${target_env//-/_}"
+          echo "CC_${target_env}=${cc_path}" >> "$GITHUB_ENV"
+          echo "AR_${target_env}=${ar_path}" >> "$GITHUB_ENV"
+      - name: Check rune, rune-kit, and rune-notify
+        run: >-
+          cargo check --target ${{ matrix.target }}
+          -p rune -p rune-headless -p rune-kit -p rune-notify -p rune-speech -p android-gallery -p android-hello
+          --features rune/embedded-fonts,rune/accessibility,rune/tooling,rune/segmenter-dictionaries,rune/speech,rune/svg,rune/avif,rune-kit/markdown,rune-kit/mermaid
+
+  apk:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-apk-x86_64
+          cache-on-failure: true
+      - name: Test Android .so symbol checker
+        shell: bash
+        run: python3 -m unittest -v scripts/check_android_so_tests.py
+      - name: Build and verify android-hello APK
+        shell: bash
+        run: bash scripts/android-run.sh --build-only --abi x86_64

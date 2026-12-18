@@ -36,23 +36,31 @@ fn merge_into_empty_own() {
     assert_eq!(out, [Item("x", 1)]);
 }
 
-slice!(SLICE: Item);
-mod one {
-    crate::register!(super::SLICE: super::Item = [super::Item("z", 1), super::Item("y", 2)]);
-}
-mod two {
-    crate::register!(super::SLICE: super::Item = [super::Item("w", 3)]);
+#[test]
+fn merge_joins_matching_footer_item_without_duplicating() {
+    let own = [Item("one", 1), Item("footer", 9)];
+    let more = [Item("footer", 10), Item("new", 5), Item("footer", 20)];
+    let out = merge(&own, &more, |i| i.0, |o, m| o.1 += m.1);
+    assert_eq!(out, [Item("one", 1), Item("new", 5), Item("footer", 39)]);
+
+    // When `own` already contains an earlier item with the same name as the footer,
+    // `more` joins the first matching entry in `own` and leaves the footer intact.
+    let dup_own = [Item("footer", 1), Item("mid", 2), Item("footer", 9)];
+    let dup_more = [Item("footer", 10), Item("new", 3)];
+    let dup_out = merge(&dup_own, &dup_more, |i| i.0, |o, m| o.1 += m.1);
+    assert_eq!(
+        dup_out,
+        [Item("footer", 11), Item("mid", 2), Item("new", 3), Item("footer", 9)]
+    );
 }
 
-#[cfg(not(target_family = "wasm"))]
 #[test]
-fn registered_parts_are_collected_in_module_order() {
-    let names: Vec<_> = collect(&SLICE).iter().map(|i| i.0).collect();
-    assert_eq!(names, ["z", "y", "w"]);
-}
+fn merge_into_single_item_own_joins_and_inserts_before_sole_footer() {
+    let own = [Item("footer", 9)];
+    let more = [Item("first", 1), Item("footer", 10), Item("second", 2)];
+    let out = merge(&own, &more, |i| i.0, |o, m| o.1 += m.1);
+    assert_eq!(out, [Item("first", 1), Item("second", 2), Item("footer", 19)]);
 
-#[cfg(target_family = "wasm")]
-#[test]
-fn wasm_lists_are_empty() {
-    assert!(collect(&SLICE).is_empty());
+    let only_footer = merge(&own, &[Item("footer", 4)], |i| i.0, |o, m| o.1 += m.1);
+    assert_eq!(only_footer, [Item("footer", 13)]);
 }

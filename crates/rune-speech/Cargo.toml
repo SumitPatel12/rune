@@ -1,0 +1,22 @@
+[package]
+name = "rune-speech"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Platform text-to-speech synthesis for Rune: Apple AVSpeechSynthesizer, Windows SAPI 5, Linux speech-dispatcher SSIP, browser Web Speech API, and deterministic FakeSpeech."
+
+[dependencies]
+rune-core = { workspace = true }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+rune-objc = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+js-sys = { workspace = true }
+wasm-bindgen = { workspace = true }
+
+[lints]
+workspace = true

@@ -5,7 +5,7 @@
 // shock:  p0 (reach pt, width pt, amount pt, chroma)  p1 (t0, duration, _, _)  aux: origin
 // lens:   p0 (bevel pt, depth pt, dispersion, magnification)  p1 (presence, frost, shadow, rim)
 //         p2 (light angle rad, tint, union k pt, radius B)  p3 rect B (w = 0: none)  shape.w morph A->B
-//         c0 tint
+//         c0 (tint.rgb, veil)
 // crt:    p0 (bulge, scanline period pt, scanline depth, chroma pt)  p1 (vignette, glow, roll, feather)
 // split:  p0 (offset x pt, offset y pt, glitch, feather)
 
@@ -39,9 +39,8 @@ fn bend_at(t: f32) -> f32 {
     return tan(tilt - bent);
 }
 
-fn shade(in: VOut) -> vec4f {
-    let i = insts[in.id];
-    let c = ctx(i, in.px);
+fn shade(i: Inst, px: vec2f) -> vec4f {
+    let c = ctx(i, px);
     let s = c.scale;
 
     if (c.variant == 0) {
@@ -129,7 +128,7 @@ fn shade(in: VOut) -> vec4f {
             col = mix(col, blr, i.xf.y);
             let k = presence * smoothstep(0.0, 0.6, frost);
             col = frosted(col, k);
-            let ip = vec2u(in.px);
+            let ip = vec2u(px);
             let n = u01(ip.x + pcg(ip.y + 7u)) - u01(ip.x * 7919u + pcg(ip.y + 31u));
             col = to_lin(max(to_srgb(col) + vec3f(n * 1.6 / 255.0 * k), vec3f(0.0)));
         } else {
@@ -139,7 +138,7 @@ fn shade(in: VOut) -> vec4f {
             let soften = min(pow(rim, 1.5) * 0.55, 1.0);
             if (soften > 1e-3 || frost > 0.0) {
                 let rad = mix(1.2, 10.0, frost);
-                let j = ign(in.px) * TAU;
+                let j = ign(px) * TAU;
                 var acc = vec3f(0.0);
                 for (var k = 0; k < 8; k++) {
                     let a = j + f32(k) * 2.39996;
@@ -151,6 +150,9 @@ fn shade(in: VOut) -> vec4f {
             }
         }
         col = mix(col, col * i.c0.rgb, i.p2.y * presence);
+        if (i.c0.a > 0.0) {
+            col = mix(col, i.c0.rgb, i.c0.a * presence);
+        }
         // Light: sky sheen, crisp specular where the rim faces the light, a fainter counter-line, hairline.
         let la = i.p2.x;
         let L = vec2f(cos(la), sin(la));
@@ -167,8 +169,19 @@ fn shade(in: VOut) -> vec4f {
         let light = (0.004 + fres + spec + inner + edge) * presence * rimk;
         col = col * (1.0 - 0.04 * presence) + vec3f(light);
         // Coverage blends glass over the untouched backdrop + shadow.
-        let base = bd(c.p, s).rgb * (1.0 - dark);
-        return vec4f(mix(base, col, coverage), 1.0);
+        let bg = bd(c.p, s);
+        let base = bg.rgb * (1.0 - dark);
+        let lens = vec4f(mix(base, col, coverage), 1.0);
+        if (i.xf.z > 0.5) {
+            let veil = i.c0.a * presence * coverage;
+            let native = vec4f(i.c0.rgb * veil, veil + dark * (1.0 - veil));
+            // The lens pipeline uses premultiplied source-over blending (`src + dst * (1 - src.a)`),
+            // so emitting `src.a > native.a` over a partial-alpha backdrop (`0 < bg.a < 1`) would
+            // double-composite `bg.a`. Keep pure source-over `native` for translucent pixels and
+            // switch to full replacing `lens` only where the backdrop is opaque (`bg.a -> 1`).
+            return mix(native, lens, smoothstep(0.95, 1.0, clamp(bg.a, 0.0, 1.0)));
+        }
+        return lens;
     }
     if (c.variant == 3) {
         let feather = max(i.p1.w, c.aa);
@@ -189,7 +202,7 @@ fn shade(in: VOut) -> vec4f {
         let sl = 0.5 + 0.5 * cos(TAU * (c.p.y - i.rect.y) / per);
         col *= 1.0 - i.p0.z * (1.0 - sl);
         // Aperture grille, very subtle.
-        let col3 = u32(floor(in.px.x)) % 3u;
+        let col3 = u32(floor(px.x)) % 3u;
         let grille = select(select(vec3f(0.94, 0.94, 1.0), vec3f(0.94, 1.0, 0.94), col3 == 1u), vec3f(1.0, 0.94, 0.94), col3 == 0u);
         col *= grille;
         var roll = 0.0;

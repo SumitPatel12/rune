@@ -6,17 +6,14 @@ license.workspace = true
 publish = false
 
 [dependencies]
-rune = { path = "../../crates/rune" }
-rune-motion = { path = "../../crates/rune-motion" }
-rune-kit = { path = "../../crates/rune-kit" }
-rune-theme-opencode = { path = "../../themes/opencode" }
-rune-fx = { path = "../../crates/rune-fx" }
-rune-light = { path = "../../crates/rune-light" }
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "wgsl"] }
-bytemuck = { version = "1.25", features = ["derive"] }
-
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["vulkan", "dx12"] }
+rune = { workspace = true, default-features = true, features = ["keys-overlay"] }
+rune-motion = { workspace = true }
+rune-kit = { workspace = true, default-features = true }
+rune-theme-opencode = { workspace = true }
+rune-fx = { workspace = true }
+rune-gpu = { workspace = true }
+rune-light = { workspace = true }
+bytemuck = { workspace = true }
 
 [lints]
 workspace = true

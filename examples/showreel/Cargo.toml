@@ -6,10 +6,10 @@ license.workspace = true
 publish = false
 
 [dependencies]
-rune = { path = "../../crates/rune" }
-rune-motion = { path = "../../crates/rune-motion" }
-rune-fx = { path = "../../crates/rune-fx" }
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "wgsl"] }
+rune = { workspace = true, default-features = true, features = ["keys-overlay"] }
+rune-motion = { workspace = true }
+rune-fx = { workspace = true }
+rune-gpu = { workspace = true }
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["vulkan", "dx12"] }
+[lints]
+workspace = true

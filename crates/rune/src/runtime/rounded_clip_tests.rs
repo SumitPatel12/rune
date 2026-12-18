@@ -43,6 +43,7 @@ fn rounded_clip_follows_paint_radii_unless_explicitly_overridden() {
     }
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn per_corner_video_clip_matches_the_primitive_mask() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceFit};
@@ -50,18 +51,20 @@ fn per_corner_video_clip_matches_the_primitive_mask() {
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut card = el().size(48.0, 32.0).absolute(8.0, 8.0).corners([12.0, 4.0, 0.0, 8.0]);
         if s.2 { card = card.continuous_corners(); }
-        if s.1 {
+        // Wrap `card` in a root `el()` so `apply_root_sizing` and `commit_root_layout` do not
+        // replace its 48x32 rect at (8, 8) with the 64x48 viewport at (0, 0).
+        el().child(if s.1 {
             card.clip_rounded(2.0).child(el().size(64.0, 48.0).absolute(-8.0, -8.0).native_surface(&s.0, SurfaceFit::Fill))
         } else {
             card.clip_soft(0.0).fill(Color::WHITE)
-        }
+        })
     }
     let surface = NativeSurface::new();
     surface.push_bytes(ByteFrame { width: 1, height: 1, format: Format::Bgra, color: ColorInfo::default(),
         planes: [vec![255; 4], vec![]] }, 1).unwrap();
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     // Compare mask coverage directly, without sRGB amplification of near-zero AA residuals.
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     let target = Offscreen::with_format(&gpu.device, 64, 48, format);
     for continuous in [false, true] {
@@ -120,7 +123,7 @@ fn rounded_clip_direct_nested_and_rectangular_intersections() {
         } else { el().child(capsule) }
     }
     assert_eq!(std::mem::size_of::<Instance>(), 128);
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let target = Offscreen::new(&gpu.device, 64, 48);
     for mode in 0..3 {
@@ -151,7 +154,7 @@ fn rounded_clip_blurred_exiting_chip_stays_inside_capsule() {
             .fill(Color { r: 0.06, g: 0.32, b: 1.0, a: 1.0 })
             .child(crate::text("Leaving").color(Color::WHITE).absolute(8.0, 6.0))))
     }
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let target = Offscreen::new(&gpu.device, 896, 176);
     let mut plain = Runtime::new((false, Live::new([0.0; 2])), view, (448.0, 88.0), Env { scale: 2.0, system_dark: true });
@@ -200,11 +203,12 @@ fn rounded_clip_blurred_exiting_chip_stays_inside_capsule() {
 
 #[test]
 fn rounded_clip_preserves_every_primitive_lane_and_feathers() {
-    let gpu = Gpu::headless();
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     let target = Offscreen::with_format(&gpu.device, 64, 48, format);
     let mut atlas = crate::text::TextSystem::default().atlas;
+    atlas.data.resize(crate::text::ATLAS_SIZE.pow(2) as usize, 0);
     for y in 0..48 { atlas.data[y * crate::text::ATLAS_SIZE as usize..y * crate::text::ATLAS_SIZE as usize + 64].fill(128); }
     atlas.dirty = Some((0, 48));
     let mut images = crate::pixels::ImageAtlas::default();
@@ -217,7 +221,7 @@ fn rounded_clip_preserves_every_primitive_lane_and_feathers() {
             uv: [0.0; 4], clip: [8.0, 8.0, 56.0, 40.0],
             fade: pack_fade([1.0, 2.0, 3.0, 4.0], [8.0, 8.0, 56.0, 40.0], [8.0, 8.0, 56.0, 40.0]) };
         match kind {
-            2 => { instance.params[0] = 0.0; instance.radii = [0.0; 4]; instance.uv = [0.0, 0.0, 64.0, 48.0]; }
+            2 => { instance.params[0] = 0.0; instance.params[2] = 0.0; instance.radii = [0.0; 4]; instance.uv = [0.0, 0.0, 64.0, 48.0]; }
             3 => { instance.uv = [4.0, 6.0, 0.0, 0.0]; instance.params[0] = 12.0; }
             4 => instance.uv = [0.8, 0.2, 0.3, 1.0],
             5 => { instance.radii = [4.0, 24.0, 60.0, 24.0]; instance.params[0] = 24.0; instance.params[2] = 1.0; }
@@ -227,7 +231,7 @@ fn rounded_clip_preserves_every_primitive_lane_and_feathers() {
         }
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[instance], (64, 48));
         let plain = pixels(&gpu, &renderer, &target);
-        instance.round_clip(16.0);
+        instance.round_clip(16.0, crate::render::ClipCurve::Circular);
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[instance], (64, 48));
         let clipped = pixels(&gpu, &renderer, &target);
         assert_eq!(renderer.layer_stats().extra_passes, 0);
@@ -245,6 +249,7 @@ fn rounded_clip_preserves_every_primitive_lane_and_feathers() {
     }
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn rounded_clip_native_video_inherits_capsule_without_a_layer() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceFit};
@@ -252,7 +257,7 @@ fn rounded_clip_native_video_inherits_capsule_without_a_layer() {
         el().child(el().size(48.0, 32.0).absolute(8.0, 8.0).clip_rounded(16.0)
             .child(el().size(64.0, 48.0).absolute(-8.0, -8.0).native_surface(surface, SurfaceFit::Fill)))
     }
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let target = Offscreen::new(&gpu.device, 64, 48);
     let surface = NativeSurface::new();
@@ -281,7 +286,7 @@ fn rounded_clip_live_truncated_text_preserves_corner_centres() {
         if s.2 { label = label.truncate_fade(); }
         el().child(capsule.child(label))
     }
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     for scale in [1.0, 2.0] { for truncate in [false, true] {
         let size = ((64.0 * scale) as u32, (48.0 * scale) as u32);
         let target = Offscreen::new(&gpu.device, size.0, size.1);
@@ -315,6 +320,46 @@ fn rounded_clip_live_truncated_text_preserves_corner_centres() {
 }
 
 #[test]
+fn live_text_clear_of_rounded_corners_draws_without_a_layer() {
+    type State = (bool, crate::LiveText);
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut card = el().size(120.0, 64.0).absolute(8.0, 8.0).radius(16.0).fill(crate::oklch(0.25, 0.04, 260.0));
+        if s.0 { card = card.clip_rounded(16.0); }
+        let label = crate::text("0000").live_text(&s.1).size(80.0, 24.0)
+            .absolute(10.0, 8.0).font(crate::TextStyle::new(20.0, 700.0)).color(Color::WHITE);
+        el().child(card.child(label))
+    }
+    let Some(gpu) = Gpu::test_headless() else { return };
+    for scale in [1.0, 2.0] {
+        let size = ((136.0 * scale) as u32, (80.0 * scale) as u32);
+        let target = Offscreen::new(&gpu.device, size.0, size.1);
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let value = crate::LiveText::new("0000");
+        let mut plain = Runtime::new((false, value.clone()), view, (136.0, 80.0), Env::new(true, scale));
+        let mut clipped = Runtime::new((true, value.clone()), view, (136.0, 80.0), Env::new(true, scale));
+        for words in ["0000", "8888", "WWWW"] {
+            value.set(words);
+            let mut outputs = Vec::new();
+            for rt in [&mut plain, &mut clipped] {
+                rt.frame(0.0);
+                assert!(rt.instances.iter().all(|i| i.params[1] != KIND_LAYER), "scale={scale} words={words}: no layer");
+                renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+                outputs.push(pixels(&gpu, &renderer, &target));
+            }
+            // The glyphs match; the card's own edge differs, a hard clip over its feathered fill.
+            let (x0, y0, x1, y1) = ((18.0 * scale) as u32, (16.0 * scale) as u32, (98.0 * scale) as u32, (40.0 * scale) as u32);
+            let mut lit = false;
+            for y in y0..y1 { for x in x0..x1 {
+                let at = ((y * size.0 + x) * 4) as usize;
+                assert!((0..4).all(|c| outputs[0][at + c].abs_diff(outputs[1][at + c]) <= 1), "scale={scale} words={words} ({x},{y})");
+                lit |= outputs[1][at] > 200;
+            } }
+            assert!(lit, "the glyphs drew");
+        }
+    }
+}
+
+#[test]
 fn rounded_clip_and_dissolve_follow_retained_presence() {
     fn view(show: &bool, _: &mut Cx<bool>) -> El {
         el().size(80.0, 40.0).clip_rounded(20.0).dissolve()
@@ -341,7 +386,7 @@ fn rounded_clip_leaves_central_scroll_rectangles_on_the_direct_path() {
         el().child(capsule.child(el().absolute(x, y).size(w, h).scroll(crate::ScrollSpec { stick_bottom: false })
             .child(el().size(120.0, 120.0).fill(Color::WHITE))))
     }
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let target = Offscreen::new(&gpu.device, 96, 64);
     for horizontal in [false, true] {
@@ -366,7 +411,7 @@ fn rounded_clip_single_line_input_keeps_the_original_mask() {
         el().child(capsule.child(crate::text_input(&s.1, crate::TextStyle::new(28.0, 700.0))
             .single_line().size(64.0, 40.0).absolute(8.0, 0.0)))
     }
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     for scale in [1.0, 2.0] {
         let size = ((96.0 * scale) as u32, (56.0 * scale) as u32);
         let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
@@ -379,7 +424,7 @@ fn rounded_clip_single_line_input_keeps_the_original_mask() {
             renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
             frames.push(pixels(&gpu, &renderer, &target));
         }
-        assert!(frames[0].chunks_exact(4).any(|p| p[3] > 0));
+        assert!(frames[0].as_chunks::<4>().0.iter().any(|p| p[3] > 0));
         for y in 0..size.1 { for x in 0..size.0 {
             let a = mask(x as f32 + 0.5, y as f32 + 0.5,
                 [8.0, 8.0, 88.0, 48.0].map(|v| v * scale), 20.0 * scale);
@@ -392,7 +437,7 @@ fn rounded_clip_single_line_input_keeps_the_original_mask() {
 
 #[test]
 fn per_corner_continuous_card_clips_image_child_and_nested_layers() {
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let target = Offscreen::new(&gpu.device, 128, 96);
 
@@ -536,4 +581,367 @@ fn per_corner_continuous_card_clips_image_child_and_nested_layers() {
         assert_eq!(out[(y * 128 + x) * 4 + 3], 0, "all four corners are clipped by the nested intersection at ({x},{y})");
     }
     assert_eq!(out[(48 * 128 + 64) * 4 + 3], 255, "interior remains opaque");
+}
+
+#[test]
+fn radius_plus_same_radius_clip_rounded_matches_single_aa() {
+    fn view(mode: &u8, _: &mut Cx<u8>) -> El {
+        let card = match *mode {
+            0 => el().key("card").size(100.0, 100.0).radius(20.0).fill(Color::WHITE),
+            1 => el().key("card").size(100.0, 100.0).radius(20.0).fill(Color::WHITE).clip_rounded(20.0),
+            2 => el().key("card").size(100.0, 100.0).clip_rounded(20.0).fill(Color::WHITE),
+            _ => el()
+                .key("card")
+                .size(100.0, 100.0)
+                .radius(20.0)
+                .fill(Color::WHITE)
+                .clip_rounded(20.0)
+                .child(el().size(100.0, 100.0).fill(Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })),
+        };
+        el().size(120.0, 120.0).padding(10.0).child(card)
+    }
+
+    let mut captures: Vec<Vec<u8>> = Vec::new();
+    for mode in 0..4u8 {
+        let mut rt = Runtime::new(mode, view, (120.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.instances.iter().all(|i| i.params[1] != KIND_LAYER), "mode={mode}: stays direct");
+        let rects: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT).collect();
+        match mode {
+            0 | 1 => {
+                assert_eq!(rects.len(), 1);
+                assert_eq!(rects[0].fade[3], 0, "mode={mode}: same-radius clip_rounded must not duplicate clip radii on own fill");
+            }
+            2 => {
+                assert_eq!(rects.len(), 1);
+                assert_eq!(unpack_clip_radii(rects[0].fade[3]), [20.0; 4], "clip_rounded-only fill retains clip radii");
+            }
+            _ => {
+                assert_eq!(rects.len(), 2);
+                assert_eq!(rects[0].fade[3], 0, "card's own matching fill skips redundant clip radii");
+                assert_eq!(unpack_clip_radii(rects[1].fade[3]), [20.0; 4], "square child stays clipped to card's rounded rect");
+            }
+        }
+        let pix = rt.capture_subtree_pixels("card").expect("capture_subtree_pixels");
+        let rgba = pix.with_rgba(|w, h, bytes| {
+            assert_eq!((w, h), (100, 100));
+            bytes.to_vec()
+        }).expect("captured RGBA");
+        captures.push(rgba);
+    }
+
+    // CPU subtree capture: radius + clip_rounded (`b`) matches radius-only (`a`) and clip-only (`c`)
+    // everywhere, with single-AA corner coverage (not squared).
+    let corner_alpha = |rgba: &[u8], x: usize, y: usize| rgba[(y * 100 + x) * 4 + 3];
+    assert!(corner_alpha(&captures[1], 6, 5) >= 140, "expected single-AA edge alpha, got {}", corner_alpha(&captures[1], 6, 5));
+    for (idx, (&a, (&b, &c))) in captures[0].iter().zip(captures[1].iter().zip(&captures[2])).enumerate() {
+        assert!(b.abs_diff(a) <= 1, "capture b vs a byte {idx}: {b} vs {a}");
+        assert!(b.abs_diff(c) <= 1, "capture b vs c byte {idx}: {b} vs {c}");
+    }
+    // Overflowing child in mode 3 is clipped to zero outside the rounded corners.
+    for (x, y) in [(0, 0), (99, 0), (99, 99), (0, 99)] {
+        assert_eq!(corner_alpha(&captures[3], x, y), 0, "child corner ({x},{y}) clipped");
+    }
+
+    // Headless GPU check when available: verify `a`, `b`, `c` match pixel-for-pixel.
+    if let Some(gpu) = Gpu::test_headless() {
+        let format = rune_gpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = Renderer::new(&gpu.device, format);
+        let target = Offscreen::with_format(&gpu.device, 120, 120, format);
+        let mut outs = Vec::new();
+        for mode in 0..3u8 {
+            let mut rt = Runtime::new(mode, view, (120.0, 120.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (120, 120));
+            outs.push(pixels(&gpu, &renderer, &target));
+        }
+        for (idx, (&a, (&b, &c))) in outs[0].iter().zip(outs[1].iter().zip(&outs[2])).enumerate() {
+            assert!(b.abs_diff(a) <= 1, "gpu b vs a byte {idx}: {b} vs {a}");
+            assert!(b.abs_diff(c) <= 1, "gpu b vs c byte {idx}: {b} vs {c}");
+        }
+    }
+}
+
+#[test]
+fn radius_plus_clip_rounded_preserves_borders_continuous_mismatched_and_layers() {
+    fn capture_rgba<S: 'static>(state: S, view: fn(&S, &mut Cx<S>) -> El) -> Vec<u8> {
+        let mut rt = Runtime::new(state, view, (120.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let pix = rt.capture_subtree_pixels("card").expect("capture");
+        pix.with_rgba(|_, _, bytes| bytes.to_vec()).expect("rgba")
+    }
+
+    // 1. Bordered card (both direct and opacity-isolated layer): same-radius `clip_rounded` matches
+    //    the unclipped bordered card while still clipping an interior child.
+    fn bordered(s: &(bool, f32), _: &mut Cx<(bool, f32)>) -> El {
+        let mut card = el()
+            .key("card")
+            .size(100.0, 100.0)
+            .radius(20.0)
+            .fill(Color::WHITE)
+            .border(2.0, Color::BLACK)
+            .opacity(s.1)
+            .child(el().absolute(30.0, 30.0).size(40.0, 40.0).fill(Color { r: 0.2, g: 0.4, b: 0.9, a: 1.0 }));
+        if s.0 { card = card.clip_rounded(20.0); }
+        el().size(120.0, 120.0).padding(10.0).child(card)
+    }
+    for opacity in [1.0, 0.6] {
+        let plain = capture_rgba((false, opacity), bordered);
+        let clipped = capture_rgba((true, opacity), bordered);
+        for (idx, (&a, &b)) in plain.iter().zip(&clipped).enumerate() {
+            assert!(a.abs_diff(b) <= 1, "bordered opacity={opacity} byte {idx}: {a} vs {b}");
+        }
+    }
+
+    // 2. Opacity-isolated and cached fill-only cards with same-radius `clip_rounded` stay single-AA.
+    fn layer_card(s: &(bool, bool), _: &mut Cx<(bool, bool)>) -> El {
+        let mut card = el()
+            .key("card")
+            .size(100.0, 100.0)
+            .radius(20.0)
+            .fill(Color::WHITE)
+            .opacity(if s.1 { 1.0 } else { 0.6 })
+            .child(el().absolute(30.0, 30.0).size(40.0, 40.0).fill(Color::BLACK));
+        if s.1 { card = card.cache(); }
+        if s.0 { card = card.clip_rounded(20.0); }
+        el().size(120.0, 120.0).padding(10.0).child(card)
+    }
+    for cached in [false, true] {
+        let plain = capture_rgba((false, cached), layer_card);
+        let clipped = capture_rgba((true, cached), layer_card);
+        for (idx, (&a, &b)) in plain.iter().zip(&clipped).enumerate() {
+            assert!(a.abs_diff(b) <= 1, "layer_card cached={cached} byte {idx}: {a} vs {b}");
+        }
+    }
+    let mut rt_cached = Runtime::new((true, true), layer_card, (120.0, 120.0), Env::new(true, 1.0));
+    rt_cached.frame(0.0);
+    let cache_layer = rt_cached.instances.iter().find(|i| i.params[1] == KIND_LAYER).expect("cache layer");
+    assert_eq!(unpack_clip_radii(cache_layer.fade[3]), [20.0; 4], "cache layer carries rounded clip");
+    let cache_fill = rt_cached.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("cache card fill");
+    assert_eq!(cache_fill.radii, [0.0; 4], "cache card fill drops redundant corner radii");
+
+    // 3. Mixed continuous corners match single-AA and still clip overflowing children.
+    fn continuous_card(s: &bool, _: &mut Cx<bool>) -> El {
+        let mut card = el()
+            .key("card")
+            .size(100.0, 100.0)
+            .corners([20.0, 8.0, 0.0, 14.0])
+            .continuous_corners()
+            .fill(Color::WHITE);
+        if *s { card = card.clip_rounded(20.0); }
+        el().size(120.0, 120.0).padding(10.0).child(card)
+    }
+    let cont_a = capture_rgba(false, continuous_card);
+    let cont_b = capture_rgba(true, continuous_card);
+    for (idx, (&a, &b)) in cont_a.iter().zip(&cont_b).enumerate() {
+        assert!(a.abs_diff(b) <= 1, "continuous byte {idx}: {a} vs {b}");
+    }
+
+    // 4. Mismatched radii: tighter clip (20 > 10) still clips; looser clip (10 < 20) keeps fill's
+    //    20 px single-AA; partial match ([20, 20, 0, 0] vs [20; 4]) drops only matched corners.
+    fn mismatched(mode: &u8, _: &mut Cx<u8>) -> El {
+        let card = match *mode {
+            0 => el().key("card").size(100.0, 100.0).radius(10.0).clip_corners([20.0; 4]).fill(Color::WHITE),
+            1 => el().key("card").size(100.0, 100.0).clip_rounded(20.0).fill(Color::WHITE),
+            2 => el().key("card").size(100.0, 100.0).radius(20.0).clip_corners([10.0; 4]).fill(Color::WHITE),
+            3 => el().key("card").size(100.0, 100.0).radius(20.0).fill(Color::WHITE),
+            _ => el().key("card").size(100.0, 100.0).corners([20.0, 20.0, 0.0, 0.0]).clip_corners([20.0; 4]).fill(Color::WHITE),
+        };
+        el().size(120.0, 120.0).padding(10.0).child(card)
+    }
+    // Check instance fade[3] expectations directly.
+    let mut rt_tight = Runtime::new(0u8, mismatched, (120.0, 120.0), Env::new(true, 1.0));
+    rt_tight.frame(0.0);
+    let r_tight = rt_tight.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("tight rect");
+    assert_eq!(unpack_clip_radii(r_tight.fade[3]), [20.0; 4], "tighter clip_corners must stay active");
+
+    let mut rt_loose = Runtime::new(2u8, mismatched, (120.0, 120.0), Env::new(true, 1.0));
+    rt_loose.frame(0.0);
+    let r_loose = rt_loose.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("loose rect");
+    assert_eq!(r_loose.fade[3], 0, "looser clip_corners is redundant with tighter fill radius");
+
+    let mut rt_partial = Runtime::new(4u8, mismatched, (120.0, 120.0), Env::new(true, 1.0));
+    rt_partial.frame(0.0);
+    let r_partial = rt_partial.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("partial rect");
+    assert_eq!(unpack_clip_radii(r_partial.fade[3]), [0.0, 0.0, 20.0, 20.0], "only unmatched bottom corners stay in clip mask");
+
+    let tight_got = capture_rgba(0u8, mismatched);
+    let tight_want = capture_rgba(1u8, mismatched);
+    let loose_got = capture_rgba(2u8, mismatched);
+    let loose_want = capture_rgba(3u8, mismatched);
+    let partial_got = capture_rgba(4u8, mismatched);
+    for (idx, (&a, &b)) in tight_got.iter().zip(&tight_want).enumerate() {
+        assert!(a.abs_diff(b) <= 1, "tight clip byte {idx}: {a} vs {b}");
+    }
+    for (idx, (&a, &b)) in loose_got.iter().zip(&loose_want).enumerate() {
+        assert!(a.abs_diff(b) <= 1, "loose clip byte {idx}: {a} vs {b}");
+    }
+    for (idx, (&a, &b)) in partial_got.iter().zip(&loose_want).enumerate() {
+        assert!(a.abs_diff(b) <= 1, "partial clip byte {idx}: {a} vs {b}");
+    }
+}
+
+#[test]
+fn bordered_rounded_clip_keeps_border_visible_over_children_and_cover_pixels() {
+    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    const W: u32 = 80;
+    const H: u32 = 80;
+
+    #[cfg(feature = "cpu-boot")]
+    fn paint_cpu<S: 'static>(rt: &Runtime<S>) -> Vec<u8> {
+        use crate::render::cpu_boot::{CpuPainter, Scene, Target};
+        let mut bgra = vec![0u8; (W * H * 4) as usize];
+        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (W, H), [0.0, 0.0, 0.0, 1.0])
+            .srgb_blend(true);
+        CpuPainter::new(1).paint(&scene, &mut Target::new(&mut bgra, W, H)).expect("cpu_boot paints");
+        bgra
+    }
+    #[cfg(feature = "cpu-boot")]
+    fn px_bgra(buf: &[u8], x: u32, y: u32) -> [u8; 4] {
+        let at = ((y * W + x) * 4) as usize;
+        [buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]
+    }
+    #[cfg(feature = "cpu-boot")]
+    fn assert_red(buf: &[u8], x: u32, y: u32, min_r: u8, label: &str) {
+        let [b, g, r, a] = px_bgra(buf, x, y);
+        assert!(r >= min_r && g <= 5 && b <= 5 && a == 255, "{label} ({x},{y}) expected red, got bgra={:?}", [b, g, r, a]);
+    }
+    #[cfg(feature = "cpu-boot")]
+    fn assert_white(buf: &[u8], x: u32, y: u32, min_c: u8, label: &str) {
+        let [b, g, r, a] = px_bgra(buf, x, y);
+        assert!(r >= min_c && g >= min_c && b >= min_c && a == 255, "{label} ({x},{y}) expected white, got bgra={:?}", [b, g, r, a]);
+    }
+
+    let white_img = crate::pixels::Pixels::new();
+    white_img.set(4, 4, vec![255u8; 64]);
+
+    // Modes: 0=direct white fill, 1=cover Pixels, 2=continuous_corners, 3=border_sides,
+    // 4=clip_corners, 5=opacity(0.8), 6=cache().
+    type CardState = (u8, crate::pixels::Pixels);
+    fn card_view(s: &CardState, _: &mut Cx<CardState>) -> El {
+        let child = if s.0 == 1 {
+            el().key("child").size(80.0, 80.0).pixels_fit(&s.1, crate::SurfaceFit::Fill)
+        } else {
+            el().key("child").size(80.0, 80.0).fill(Color::WHITE)
+        };
+        let mut card = el().key("card").size(80.0, 80.0);
+        card = match s.0 {
+            2 => card.radius(12.0).continuous_corners().border(2.0, RED).clip_rounded(12.0),
+            3 => card.radius(12.0).border_sides([4.0, 0.0, 2.0, 3.0], RED).clip_rounded(12.0),
+            4 => card.radius(12.0).border(2.0, RED).clip_corners([16.0, 6.0, 0.0, 12.0]),
+            5 => card.radius(12.0).border(2.0, RED).clip_rounded(12.0).opacity(0.8),
+            6 => card.radius(12.0).border(2.0, RED).clip_rounded(12.0).cache(),
+            _ => card.radius(12.0).border(2.0, RED).clip_rounded(12.0),
+        };
+        card.child(child)
+    }
+
+    for mode in 0..7u8 {
+        let mut rt = Runtime::new((mode, white_img.clone()), card_view, (80.0, 80.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        if mode <= 4 {
+            assert!(!rt.instances.iter().any(|i| i.params[1] == KIND_LAYER), "mode={mode} stays direct (extra_passes == 0)");
+        }
+        if mode == 0 && let Some(gpu) = Gpu::test_headless() {
+            let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (W, H));
+            assert_eq!(renderer.layer_stats().extra_passes, 0, "ordinary bordered card uses 0 extra passes");
+        }
+        let child_inst = rt.instances.iter().rev()
+            .find(|i| i.params[1] == KIND_RECT || i.params[1] == KIND_IMAGE)
+            .expect("child primitive");
+        match mode {
+            0 | 1 | 5 | 6 => {
+                assert_eq!(child_inst.clip, [2.0, 2.0, 78.0, 78.0]);
+                assert_eq!(unpack_clip_radii(child_inst.fade[3]), [10.0; 4]);
+            }
+            2 => {
+                assert_eq!(child_inst.clip, [2.0, 2.0, 78.0, 78.0]);
+                assert_eq!(unpack_clip_radii(child_inst.fade[3]), [-10.0; 4]);
+            }
+            3 => {
+                assert_eq!(child_inst.clip, [3.0, 4.0, 80.0, 78.0]);
+                assert_eq!(unpack_clip_radii(child_inst.fade[3]), [8.0, 8.0, 10.0, 9.0]);
+            }
+            4 => {
+                assert_eq!(child_inst.clip, [2.0, 2.0, 78.0, 78.0]);
+                assert_eq!(unpack_clip_radii(child_inst.fade[3]), [14.0, 4.0, 0.0, 10.0]);
+            }
+            _ => {}
+        }
+        #[cfg(feature = "cpu-boot")]
+        {
+            let cpu = paint_cpu(&rt);
+            let min_c = if mode == 5 { 180 } else { 250 };
+            let label = format!("mode={mode}");
+            assert_red(&cpu, 40, 0, min_c, &label);
+            assert_red(&cpu, 40, 1, min_c, &label);
+            assert_red(&cpu, 0, 40, min_c, &label);
+            assert_red(&cpu, 40, 78, min_c, &label);
+            if mode == 3 {
+                assert_red(&cpu, 40, 3, min_c, &label);
+                assert_white(&cpu, 79, 40, min_c, &label);
+            } else {
+                assert_red(&cpu, 78, 40, min_c, &label);
+                assert_red(&cpu, 79, 40, min_c, &label);
+            }
+            if matches!(mode, 0 | 1 | 5 | 6) {
+                assert_red(&cpu, 4, 4, min_c, &label);
+            }
+            assert_white(&cpu, 40, 40, min_c, &label);
+            assert_eq!(px_bgra(&cpu, 0, 0), [0, 0, 0, 255], "{label} outer corner clipped");
+        }
+    }
+
+    // Raised descendant inside a bordered rounded card keeps the inset padding-box clip.
+    fn raised_view(_: &(), _: &mut Cx<()>) -> El {
+        el().child(
+            el().size(48.0, 32.0).absolute(8.0, 8.0)
+                .radius(12.0).border(2.0, RED).clip_rounded(12.0).opacity(0.8)
+                .child(el().size(64.0, 48.0).absolute(-8.0, -8.0).fill(Color::WHITE).raise()),
+        )
+    }
+    let mut rt_raised = Runtime::new((), raised_view, (64.0, 48.0), Env::new(true, 1.0));
+    rt_raised.frame(0.0);
+    let raised_layer = rt_raised.instances.iter()
+        .find(|i| i.params[1] == KIND_LAYER && i.fade[3] != 0)
+        .expect("reopened raised rounded clip layer");
+    assert_eq!(raised_layer.clip, [10.0, 10.0, 54.0, 38.0]);
+    assert_eq!(unpack_clip_radii(raised_layer.fade[3]), [10.0; 4]);
+
+    // frame_snapshot emits the inset rounded PushClip before the child's Fill.
+    let mut rt_snap = Runtime::new((0u8, white_img.clone()), card_view, (80.0, 80.0), Env::new(true, 1.0));
+    let snap = rt_snap.frame_snapshot(0.0).snapshot;
+    let child_pos = snap.commands.iter()
+        .position(|c| matches!(c, crate::PaintCommand::Fill { key: Some(k), .. } if k.as_ref() == "child"))
+        .expect("child fill in snapshot");
+    let has_inset_clip = snap.commands[..child_pos].iter().any(|c| matches!(
+        c,
+        crate::PaintCommand::PushClip(rb)
+            if rb.rect == [2.0, 2.0, 76.0, 76.0] && rb.radii == [10.0; 4]
+    ));
+    assert!(has_inset_clip, "frame_snapshot must push inset padding-box rounded clip before child: {:?}", snap.commands);
+
+    // PaintKeep strict verification stays clean across scroll shifts of bordered rounded cards.
+    fn scroll_view(_: &(), _: &mut Cx<()>) -> El {
+        let mut list = crate::col().size(120.0, 600.0).gap(8.0);
+        for k in 0..8 {
+            list = list.child(
+                el().key(format!("row-{k}")).size(100.0, 60.0).radius(12.0).border(2.0, RED).clip_rounded(12.0)
+                    .child(el().size(100.0, 60.0).fill(Color::WHITE)),
+            );
+        }
+        crate::col().key("vp").size(120.0, 200.0).scroll(crate::ScrollSpec { stick_bottom: false }).child(list)
+    }
+    let mut rt_scroll = Runtime::new((), scroll_view, (120.0, 200.0), Env::new(true, 1.0));
+    rt_scroll.set_paint_keep_strict(true);
+    rt_scroll.frame(0.0);
+    for y in [16.0f32, 32.0, 48.0, 96.0, 24.0] {
+        rt_scroll.update_if(|_, tx| {
+            tx.scroll_to_instant("vp", 0.0, y);
+            false
+        });
+        rt_scroll.frame(1.0 / 120.0);
+        assert_eq!(rt_scroll.paint_keep_mismatches(), 0, "scroll y={y} must keep PaintKeep exact");
+    }
 }
