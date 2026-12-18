@@ -86,6 +86,37 @@ fn element_info_separates_padding_from_overlay_and_layout_borders() {
 }
 
 #[test]
+fn element_info_excludes_virtual_spacers_from_padding() {
+    for horizontal in [false, true] {
+        let mut rt = Runtime::new(horizontal, |&horizontal, _| {
+            let list = if horizontal { row().h_full() } else { col().w_full() };
+            let list = list.key("rows").fill(RED).pl(6.0).pt(7.0).pr(8.0).pb(9.0)
+                .border_sides([0.25, 1.25, 2.0, 0.0], BLUE).border_layout()
+                .growth(GrowthSpec::default()).virtual_rows(
+                    2000, 20.0, |_: &bool, i| format!("r{i}").into(),
+                    |_: &bool, _| el().size(20.0, 20.0),
+                );
+            let scroll = col().size(300.0, 400.0).scroll(ScrollSpec { stick_bottom: false });
+            let scroll = if horizontal { scroll.scroll_x() } else { scroll };
+            scroll.child(list)
+        }, (300.0, 400.0), Env::new(true, 2.0));
+        for target in [None, Some("r1000"), Some("r1999")] {
+            if let Some(key) = target {
+                rt.update(|_, tx| { tx.instant(); tx.scroll_into_view(key); });
+            }
+            rt.frame(0.0);
+            for _ in 0..60 { if !rt.frame(1.0 / 120.0) { break; } }
+            let nodes = rt.elements();
+            let list = info(&nodes, "rows");
+            assert_eq!(list.padding, [6.0, 7.0, 8.0, 9.0]);
+            let axis = usize::from(!horizontal);
+            assert!(list.inset[axis] + list.inset[axis + 2] > 1000.0);
+            if let Some(key) = target { info(&nodes, key); }
+        }
+    }
+}
+
+#[test]
 fn element_info_reports_border_color_only_when_bordered() {
     let view = |_: &(), _: &mut Cx<()>| {
         col().key("root").size(300.0, 200.0)

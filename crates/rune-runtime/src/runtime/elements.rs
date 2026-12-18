@@ -297,11 +297,19 @@ impl RuntimeCore {
                         let inset = self.tree.tables.node_inset(n);
                         let [top, right, bottom, left] = crate::runtime::commit::device::border_widths(&n.vis, s);
                         let border_widths = [left, top, right, bottom];
-                        let padding = if n.vis.border_layout {
+                        let mut padding = if n.vis.border_layout {
                             std::array::from_fn(|i| (inset[i] - border_widths[i]).max(0.0))
                         } else {
                             inset
                         };
+                        // Virtual windows extend the main-axis inset with unmounted rows.
+                        // Keep the resolved cross-axis padding, which may be a percentage.
+                        let list = self.commit.virtuals.get(n.path.as_str());
+                        if let Some(v) = list {
+                            let axis = usize::from(!v.horizontal);
+                            padding[axis] = v.pad_start();
+                            padding[axis + 2] = v.pad_end();
+                        }
                         Some(ElementInfo {
                             trace_name: n.trace_name,
                             trace_namespace: n.trace_namespace,
@@ -404,7 +412,7 @@ impl RuntimeCore {
                             stuck: sticky::scalar_stuck(self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2])),
                             stuck_xy: self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2]),
                             material_fallback: self.paint.material_fallback(n.id),
-                            virtual_extent: self.commit.virtuals.contains_key(n.path.as_str()) && n.vis.fill.a == 0.0
+                            virtual_extent: list.is_some() && n.vis.fill.a == 0.0
                                 && n.vis.border_width() == 0.0 && n.vis.shadows.is_empty() && n.text().is_none() && n.vis.icon.is_none(),
                         })
                     })
