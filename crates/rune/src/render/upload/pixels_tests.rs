@@ -876,10 +876,14 @@ fn upload_images_recovers_after_staging_loss_without_oob_panic() {
     renderer.draw(&mut enc_dropped, &target.view, [0.0, 0.0, 0.0, 1.0]);
     let lost_before = renderer.uploads.staging(device, queue).lost();
     drop(enc_dropped);
-    assert!(
-        renderer.uploads.staging(device, queue).lost() > lost_before,
-        "dropping unsubmitted encoder must increment staging.lost()"
-    );
+    // Shared-texture devices write these pages in place: no staging chunk rides the encoder,
+    // so dropping it loses nothing.
+    if !rune_gpu::uses_shared_textures(device) {
+        assert!(
+            renderer.uploads.staging(device, queue).lost() > lost_before,
+            "dropping unsubmitted encoder must increment staging.lost()"
+        );
+    }
 
     // Frame 2: same page count (old_len == new_len == 1) must recover without OOB panic at keys[0].
     renderer.upload_images(device, queue, &mut images);

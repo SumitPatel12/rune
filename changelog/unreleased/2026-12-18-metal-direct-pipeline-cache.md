@@ -1,0 +1,1 @@
+- **Metal:** render and compute pipelines created on the native device go through the `PipelineCache` archive again, so `PipelineCache::get_data` has compiled pipelines to save and a warm launch reuses them instead of recompiling.
