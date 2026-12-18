@@ -92,6 +92,10 @@ fn wrapping_delta_u32(delta: isize) -> u32 {
 }
 
 impl Places {
+    pub(super) fn indexed_count(&self) -> usize {
+        self.by_hash.len() + self.collided.len()
+    }
+
     pub(super) fn indices(&self) -> impl Iterator<Item = usize> + '_ {
         self.by_hash.values().chain(self.collided.values())
             .map(|raw| raw.wrapping_add(self.head_offset) as usize)

@@ -142,12 +142,26 @@ fn a_row_index_keys_the_rows_near_the_viewport_and_lays_out_as_every_key_does() 
         KEYS.get()
     );
 
+    // A one-row append takes the recycled buffer path and preserves the viewport.
+    KEYS.set(0);
+    for rt in [&mut a, &mut b] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.0 += 1;
+            s.2 += 1;
+        });
+        until_idle(rt);
+    }
+    same(&a, &b, "one row appended");
+    assert_eq!(visible(&b), before);
+    assert!(KEYS.get() < 800);
+
     // Rows removed above and below the reader, the tall row among them.
     KEYS.set(0);
     for rt in [&mut a, &mut b] {
         rt.update(|s, tx| {
             tx.instant();
-            s.0 = 2;
+            s.0 = 3;
             s.1 = 1100;
             s.2 = 160_000;
         });
@@ -164,7 +178,7 @@ fn a_row_index_keys_the_rows_near_the_viewport_and_lays_out_as_every_key_does() 
     for rt in [&mut a, &mut b] {
         rt.update(|s, tx| {
             tx.instant();
-            s.0 = 3;
+            s.0 = 4;
             s.2 = 100;
         });
         until_idle(rt);

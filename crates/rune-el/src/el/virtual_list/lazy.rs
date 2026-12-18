@@ -2,7 +2,16 @@
 //! Empty slots have never been visited and must be populated before mounting a row.
 use super::{GridRowMap, OptExtent, Places, RowExtentIndex, RowKey, VirtualList};
 use crate::{el::virtual_rows::RowSource, states::StatesRef};
-use std::{ops::Range, rc::Rc};
+use std::{mem, ops::Range, rc::Rc};
+
+// Leave bounded headroom for small appends. Never double a million-row buffer.
+fn slots<T: Clone>(mut storage: Vec<T>, count: usize, value: T) -> Vec<T> {
+    if storage.capacity() < count {
+        storage.reserve_exact(count - storage.len() + (count / 16).min(1024));
+    }
+    storage.resize(count, value);
+    storage
+}
 
 impl VirtualList {
     #[doc(hidden)]
@@ -87,43 +96,115 @@ impl VirtualList {
         self.materialize_pending();
         let n = rows.count;
         super::places::assert_row_count_fits_u32(n);
-        let mut keys = vec![RowKey::default(); n];
-        let mut places = Places::default();
-        let mut measured = vec![OptExtent::NONE; n];
+        // If only a fraction of a large list has been visited, stage just those rows
+        // and recycle the dense buffers. After a deep scroll or a large shrink, fresh
+        // arrays are cheaper and release excess capacity.
+        let visited = self.places.indexed_count();
+        let recycle = self.lazy_keys
+            && self.keys.len() == self.measured.len()
+            && n >= self.keys.capacity() / 2
+            && n <= self.keys.capacity()
+            && visited < n / 4;
+        let mut removed = 0;
+        let mut drop_key = |key: &str| {
+            if removed < 1024 {
+                dropped(key);
+                removed += 1;
+            }
+        };
+        let mut saved = Vec::new();
+        if recycle {
+            saved.reserve_exact(visited);
+            for old in self.places.indices() {
+                let key = &mut self.keys[old];
+                if let Some(i) = rows.lookup(state, key) {
+                    saved.push((
+                        i,
+                        key.clone(),
+                        self.born[old],
+                        self.measured[old],
+                        self.row_no_anchor.get(old).copied().unwrap_or(false),
+                    ));
+                } else {
+                    drop_key(key);
+                    *key = RowKey::default();
+                }
+            }
+        }
+        let mut anchor = if recycle {
+            // Only surviving slots still have keys. Resolve against the old geometry.
+            offset.and_then(|o| self.first_visible_in_viewport(o, |k| !k.is_empty()))
+        } else {
+            None
+        };
+        let (mut keys, mut measured, mut born) = if recycle {
+            for i in self.places.indices() {
+                self.keys[i] = RowKey::default();
+                self.measured[i] = OptExtent::NONE;
+            }
+            self.born.clear();
+            (
+                Vec::from(mem::take(&mut self.keys)),
+                Vec::from(mem::take(&mut self.measured)),
+                Vec::from(mem::take(&mut self.born)),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        keys = slots(keys, n, RowKey::default());
+        measured = slots(measured, n, OptExtent::NONE);
+        born = slots(born, n, commit);
+        let mut places = Places::with_capacity(visited.min(n));
         let mut flags = if self.row_no_anchor.is_empty() {
             Vec::new()
         } else {
             vec![false; n]
         };
-        let mut born = vec![commit; n];
         let mut extents =
             RowExtentIndex::with_gap(n, f64::from(self.estimate), f64::from(self.gap));
-        let mut removed = 0;
-        for old in self.places.indices() {
-            let key = &self.keys[old];
-            let Some(i) = rows.lookup(state, key).filter(|&i| keys[i].is_empty()) else {
-                if removed < 1024 {
-                    dropped(key);
-                    removed += 1;
-                }
-                continue;
-            };
-            keys[i] = key.clone();
-            places.insert(&keys, key, i);
-            born[i] = self.born[old];
+        let mut carry = |i: usize, key: RowKey, birth, height: OptExtent, excluded| {
+            if i >= n || !keys[i].is_empty() {
+                drop_key(&key);
+                return;
+            }
+            keys[i] = key;
+            places.insert(&keys, &keys[i], i);
+            born[i] = birth;
             if !flags.is_empty() {
-                flags[i] = self.row_no_anchor[old];
+                flags[i] = excluded;
             }
-            if self.measured.len() == self.keys.len()
-                && let Some(height) = self.measured[old].to_option()
-            {
-                measured[i] = self.measured[old];
-                extents.set_extent(i, f64::from(height));
+            if let Some(h) = height.to_option() {
+                measured[i] = height;
+                extents.set_extent(i, f64::from(h));
             }
+        };
+        if recycle {
+            for (i, key, birth, height, excluded) in saved {
+                carry(i, key, birth, height, excluded);
+            }
+        } else {
+            for old in self.places.indices() {
+                let key = &self.keys[old];
+                let height = if self.measured.len() == self.keys.len() {
+                    self.measured[old]
+                } else {
+                    OptExtent::NONE
+                };
+                carry(
+                    rows.lookup(state, key).unwrap_or(n),
+                    key.clone(),
+                    self.born[old],
+                    height,
+                    self.row_no_anchor.get(old).copied().unwrap_or(false),
+                );
+            }
+            anchor = offset.and_then(|o| {
+                self.first_visible_in_viewport(o, |k| places.get(&keys, k).is_some())
+            });
         }
-        let anchor = offset
-            .filter(|&o| !(skip_anchor_on_reorder && removed == 0) && self.anchors_at(o))
-            .and_then(|o| self.first_visible_in_viewport(o, |k| places.get(&keys, k).is_some()));
+        if skip_anchor_on_reorder && removed == 0 {
+            anchor = None;
+        }
         self.keys_fresh = true;
         self.held = anchor.is_some();
         self.finish_rekey(
